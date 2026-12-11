@@ -18,7 +18,10 @@ cleanup() {
     local result=$?
     kill "$app_pid" 2>/dev/null || true
     wait "$app_pid" 2>/dev/null || true
-    if ((result != 0)); then printf 'GTK test files: %s\n' "$sandbox" >&2; fi
+    if ((result != 0)); then
+        printf 'GTK test files: %s\n' "$sandbox" >&2
+        if [[ -s "$sandbox/app.log" ]]; then cat "$sandbox/app.log" >&2; fi
+    fi
 }
 trap cleanup EXIT
 find_window() {
