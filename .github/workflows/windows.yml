@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 90
     env:
       AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
-      AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
+      AETHER_UI_REV: 5916ddc5eb06ad60c90fab382d97ed721c7a945e
       AE3D_REV: 3e36351c77513baa5d35bf18873da54b5e78b8d0
       AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
       REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f

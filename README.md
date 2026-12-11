@@ -4,13 +4,13 @@ Build floating islands, plant trees, and watch wildlife explore in a standalone 
 
 ## Build and run
 
-Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `b818848e` and Ae3D PR #1442 head `3e36351c`, which includes the CPU-canvas flat-RGB and sample-grid support Voxel uses. That exact Ae3D head and its aephysics submodule `e15ca74c` passed local GTK/X11, CPU-only Wayland, and Win32-under-Wine gameplay integration. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
+Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `5916ddc5` and Ae3D PR #1442 head `3e36351c`, which includes the CPU-canvas flat-RGB and sample-grid support Voxel uses. That exact Ae3D head and its aephysics submodule `e15ca74c` passed local GTK/X11, CPU-only Wayland, and Win32-under-Wine gameplay integration. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
 
 ```sh
 tmpdeps="$(mktemp -d)"
 trap 'rm -rf "$tmpdeps"' EXIT
 git clone https://github.com/aether-lang-dev/aether-ui.git "$tmpdeps/aether-ui"
-git -C "$tmpdeps/aether-ui" checkout --detach b818848eca4c210d3dbb70e430ee26fc0f6e942c
+git -C "$tmpdeps/aether-ui" checkout --detach 5916ddc5eb06ad60c90fab382d97ed721c7a945e
 git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$tmpdeps/ae3d"
 git -C "$tmpdeps/ae3d" fetch origin refs/pull/1442/head
 test "$(git -C "$tmpdeps/ae3d" rev-parse FETCH_HEAD)" = 3e36351c77513baa5d35bf18873da54b5e78b8d0
