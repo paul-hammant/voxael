@@ -29,7 +29,8 @@ jobs:
           release: "15.1"
           envs: AETHER_REV AETHER_UI_REV AE3D_REV AEPHYSICS_REV REXXAE_REV
           prepare: |
-            pkg install -y bash curl gdb git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
+            pkg install -y bash curl dejavu gdb git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
+            fc-cache -f
           run: |
             set -eu
             Xvfb :99 -screen 0 1366x900x24 >/tmp/voxel-xvfb.log 2>&1 &
