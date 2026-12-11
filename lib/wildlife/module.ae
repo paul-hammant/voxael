@@ -1,0 +1,171 @@
+import std.math
+import catalog
+import world
+import world(World, Piece, Pose)
+
+exports(step)
+
+const PI = 3.141592653589793
+const GAIT_INTERVAL = 0.08
+
+distance(a: Pose, b: Pose) -> float {
+    dx = a.cell.x - b.cell.x
+    dz = a.cell.z - b.cell.z
+    u = dx - dz
+    v = (dx + dz) * 0.5 - (a.bottom - b.bottom) * world.LEVEL
+    return math.sqrt(u * u + v * v)
+}
+
+exposed(w: *World, tile: *Piece) -> bool {
+    if !world.walkable(tile) { return false }
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+    tile_x = tile.pos.x - tile.pos.z
+    tile_y = (tile.pos.x + tile.pos.z) * 0.5 - tile.bottom
+    top_y = tile_y - source_eight * catalog.default_scale(tile.kind) * tile.size / source_grid
+    for (j = 0; j < world.count(w); j++) {
+        other = world.at(w, j)
+        if other == tile { continue }
+        // The QML exposure check considers modular blocks and trees only;
+        // props such as bridges do not cover or support a block surface.
+        if !catalog.is_block(other.kind) && !catalog.is_tree(other.kind) { continue }
+        if other.pos.y <= tile.pos.y { continue }
+        other_x = other.pos.x - other.pos.z
+        other_y = (other.pos.x + other.pos.z) * 0.5 - other.bottom
+        // Match VoxelAnimal.qml's exposed-top test: it compares each card's
+        // projected ground center to the block's projected top center in a
+        // 28-pixel AABB, rather than testing 3D box intersection.
+        if math.abs_float(other_x - tile_x) * source_grid <= 28.0 &&
+        math.abs_float(other_y - top_y) * source_grid <= 28.0 { return false }
+    }
+    return true
+}
+
+pause_animal(animal: *Piece) {
+    // VoxelAnimal.qml chooses the post-walk fox/cat sitting pose before it
+    // draws the next wander interval.
+    if animal.kind == 11 || animal.kind == 12 { animal.sitting = math.random_float() > 0.45 }
+    animal.idle_period = 3.2 + math.random_float() * 4.2
+    animal.wait = animal.idle_period
+    if animal.kind == 10 { animal.peck = 0.8 }
+}
+
+walk_to(animal: *Piece, target: Pose) {
+    here = animal.from_pose
+    animal.to_pose = target
+    animal.progress = 0.0
+    animal.walk_timer = 0.0
+    animal.sitting = false
+    animal.peck = 0.0
+    // QML animal facing is selected from the horizontal screen displacement.
+    dx = (target.cell.x - target.cell.z) - (here.cell.x - here.cell.z)
+    animal.animal_facing = if dx >= 0.0 { 3 } else { 1 }
+    animal.walking = true
+}
+
+idle_turn(animal: *Piece) {
+    animal.animal_facing = (animal.animal_facing + 2) % 4
+    animal.idle_period = 3.2 + math.random_float() * 4.2
+    animal.wait = animal.idle_period
+    if animal.kind == 10 { animal.peck = 0.8 }
+    else if animal.kind == 11 || animal.kind == 12 { animal.sitting = !animal.sitting }
+}
+
+wander(w: *World, animal: *Piece) {
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+    here = animal.from_pose
+    current = here
+    nearest = 1e9
+    found_surface = false
+    for (j = 0; j < world.count(w); j++) {
+        tile = world.at(w, j)
+        if !exposed(w, tile) { continue }
+        surface = world.surface_pose(tile)
+        d = distance(here, surface)
+        // VoxelAnimal.qml adds 1000 pixels when a candidate's elevation
+        // differs from the animal, then picks the nearest surface node.
+        if surface.cell.y != here.cell.y { d += 1000.0 / source_grid }
+        if d < nearest {
+            nearest = d
+            current = surface
+            found_surface = true
+        }
+    }
+    if found_surface && nearest > 25.0 / source_grid {
+        walk_to(animal, current)
+        return
+    }
+    neighbours = make([]Pose, world.count(w))
+    neighbour_count = 0
+    for (j = 0; j < world.count(w); j++) {
+        tile = world.at(w, j)
+        if !world.walkable(tile) { continue }
+        p = world.surface_pose(tile)
+        d = distance(current, p)
+        // QML reach is Style.space(8) * (2.2 * size) * 4.2 pixels. Convert
+        // through the same rounded source grid used by imported positions;
+        // at non-default shell scales the grid need not stay 28 pixels.
+        reach = (source_eight * 2.2 * 4.2 / source_grid) * animal.size
+        level_matches = p.cell.y == current.cell.y
+        // QML tests Euclidean screen distance and exact elevation, without
+        // requiring a face-adjacent grid edge or an axis-aligned step.
+        adjacent = level_matches && d > 5.0 / source_grid && d <= reach
+        if !adjacent { continue }
+        if !exposed(w, tile) { continue }
+        neighbours[neighbour_count] = p
+        neighbour_count++
+    }
+    if neighbour_count == 0 {
+        // QML turns around at a dead end. Chickens peck; foxes and cats
+        // toggle their sitting pose. Sheep and pigs simply wait.
+        idle_turn(animal)
+        return
+    }
+    // QML builds its ordered neighbor array, then makes exactly one random
+    // draw to choose an index. Keep that draw count stable so later animals'
+    // timers and routes consume the same shared sequence.
+    index = math.floor(math.random_float() * neighbour_count) as int
+    walk_to(animal, neighbours[index])
+}
+
+step(w: *World, dt: float, hovered: *Piece = null) -> bool {
+    visible_change = false
+    for (i = 0; i < world.count(w); i++) {
+        animal = world.at(w, i)
+        if !catalog.is_animal(animal.kind) { continue }
+        if animal.walking {
+            visible_change = true
+            // QML completes a started hop even if its destination block is
+            // edited away mid-flight. The next wander timer then recovers an
+            // unsupported animal to the nearest exposed block.
+            if w.profile > 0 {
+                animal.walk_timer += dt
+                while animal.walk_timer >= GAIT_INTERVAL {
+                    animal.walk_step = (animal.walk_step + GAIT_INTERVAL * PI * 8.0) % (PI * 8.0)
+                    animal.walk_timer -= GAIT_INTERVAL
+                }
+            }
+            animal.progress += dt / 1.1
+            if animal.progress >= 1.0 {
+                animal.from_pose = animal.to_pose
+                animal.walking = false
+                pause_animal(animal)
+            }
+            continue
+        }
+        if animal.peck > 0.0 {
+            animal.peck -= dt
+            visible_change = true
+        }
+        // QML stops scheduling new wildlife while Off, but an already-running
+        // walk and its post-walk peck animation finish independently.
+        if w.profile == 0 { continue }
+        animal.wait -= dt
+        if animal.wait <= 0.0 {
+            if animal == hovered || animal.selected { animal.wait = animal.idle_period }
+            else { wander(w, animal); visible_change = true }
+        }
+    }
+    return visible_change
+}

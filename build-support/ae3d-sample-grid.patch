@@ -1,0 +1,290 @@
+--- a/src/ae3d/cpucanvas/module.ae
++++ b/src/ae3d/cpucanvas/module.ae
+@@ -32,7 +32,7 @@
+ import ae3d.jobs
+ import ae3d.geometry (GeoMesh, VERTEX_FLOATS, SKIN_FLOATS, STREAM_COLOUR)
+ 
+-exports (CpuCanvas, CpuPair, new, canvas_free, begin, draw, pixels, width, height, pair, pair_flat_rgb, pair_mesh_color, pair_mesh_flat_rgb, pair_free, last_error, triangles_drawn,
++exports (CpuCanvas, CpuPair, new, new_samples, canvas_free, begin, draw, pixels, width, height, pair, pair_flat_rgb, pair_mesh_color, pair_mesh_flat_rgb, pair_free, last_error, triangles_drawn,
+          lens, v2, v3, v4, mat4_cell, texture_cell)
+ 
+ extern calloc(count: long, size: long) -> ptr
+@@ -58,8 +58,11 @@
+ struct CpuCanvas {
+     w: int
+     h: int
+-    color: ptr          // u8[w * h * 4], RGBA, row 0 the top
+-    depth: ptr          // f32[w * h]
++    color: ptr          // resolved u8[w * h * 4], RGBA, row 0 the top
++    samples: int        // sample grid width: 1, 2 or 3
++    sample_color: ptr   // u8[w * h * samples * samples * 4]
++    sample_depth: ptr   // f32[w * h * samples * samples]
++    resolved: bool
+     drawn: int          // triangles drawn since begin, after clipping and culling
+ }
+ 
+@@ -155,12 +158,22 @@
+ }
+ 
+ new(w: int, h: int) -> *CpuCanvas {
++    return new_samples(w, h, 1)
++}
++
++// A 2x2 or 3x3 pixel sample grid resolves triangle-edge coverage to the same
++// logical pixel dimensions. The ordinary constructor keeps the 1x path.
++new_samples(w: int, h: int, grid: int) -> *CpuCanvas {
+     if w <= 0 || h <= 0 { return null }
++    if grid < 1 || grid > 3 { return null }
+     c = calloc(1, sizeof(CpuCanvas)) as *CpuCanvas
+     c.w = w
+     c.h = h
+     c.color = calloc((w * h * 4) as long, 1)
+-    c.depth = calloc((w * h) as long, 4)
++    c.samples = grid
++    n = w * h * grid * grid
++    c.sample_color = calloc((n * 4) as long, 1)
++    c.sample_depth = calloc(n as long, 4)
+     begin(c, 0.0, 0.0, 0.0, 0.0)
+     return c
+ }
+@@ -168,15 +181,42 @@
+ canvas_free(c: *CpuCanvas) {
+     if c == null { return }
+     free(c.color)
+-    free(c.depth)
++    free(c.sample_color)
++    free(c.sample_depth)
+     free(c as ptr)
+ }
+ 
+ width(c: *CpuCanvas) -> int { return c.w }
+ height(c: *CpuCanvas) -> int { return c.h }
+ 
+-// Its RGBA bytes, row 0 the top: the canvas's own, valid until it is freed.
+-pixels(c: *CpuCanvas) -> ptr { return c.color }
++// Its resolved RGBA bytes, row 0 the top: valid until the canvas is freed or
++// drawn again. Resolving happens lazily, after all scene meshes have drawn.
++pixels(c: *CpuCanvas) -> ptr {
++    if c == null { return null }
++    if !c.resolved {
++        out = c.color as byte[]
++        samples = c.sample_color as byte[]
++        grid = c.samples
++        count = grid * grid
++        i = 0
++        while i < c.w * c.h {
++            k = 0
++            while k < 4 {
++                total = 0
++                j = 0
++                while j < count {
++                    total += samples[(i * count + j) * 4 + k] as int
++                    j++
++                }
++                out[i * 4 + k] = ((total + count / 2) / count) as byte
++                k++
++            }
++            i++
++        }
++        c.resolved = true
++    }
++    return c.color
++}
+ 
+ // Triangles drawn since `begin`, after clipping and culling: a test's proof.
+ triangles_drawn(c: *CpuCanvas) -> int { return c.drawn }
+@@ -195,8 +235,10 @@
+     b = unorm(blue)
+     a = unorm(alpha)
+     px = c.color as byte[]
+-    d = c.depth as f32[]
+-    n = c.w * c.h
++    px = c.sample_color as byte[]
++    d = c.sample_depth as f32[]
++    count = c.samples * c.samples
++    n = c.w * c.h * count
+     i = 0
+     while i < n {
+         px[i * 4] = r as byte
+@@ -206,6 +248,7 @@
+         d[i] = 1.0 as f32
+         i = i + 1
+     }
++    c.resolved = false
+     c.drawn = 0
+ }
+ 
+@@ -309,8 +352,8 @@
+ fn screen(d: *Draw, a: f32[], at: int, t: f32[], to: int) {
+     w = a[at + 3] as float
+     iw = 1.0 / w
+-    t[to] = snap(((a[at] as float) * iw * 0.5 + 0.5) * d.c.w) as f32
+-    t[to + 1] = snap(((a[at + 1] as float) * iw * 0.5 + 0.5) * d.c.h) as f32
++    t[to] = (snap(((a[at] as float) * iw * 0.5 + 0.5) * d.c.w * d.c.samples) / d.c.samples) as f32
++    t[to + 1] = (snap(((a[at + 1] as float) * iw * 0.5 + 0.5) * d.c.h * d.c.samples) / d.c.samples) as f32
+     t[to + 2] = ((a[at + 2] as float) * iw) as f32
+     t[to + 3] = iw as f32
+     k = 0
+@@ -425,8 +468,10 @@
+     c = d.c
+     sv = SV + d.p.vary
+     tris = d.tris as f32[]
+-    px = c.color as byte[]
+-    zb = c.depth as f32[]
++    px = c.sample_color as byte[]
++    zb = c.sample_depth as f32[]
++    grid = c.samples
++    sample_count = grid * grid
+     vary = floats_of(d.scratch + ((worker * (d.p.vary + 5) * 4) as long), d.p.vary)
+     out = floats_of(d.scratch + (((worker * (d.p.vary + 5) + d.p.vary) * 4) as long), 4)
+     kill = ints_of(d.kills + ((worker * 4) as long), 1)
+@@ -457,9 +502,11 @@
+         bottom = y0
+         if y1 > bottom { bottom = y1 }
+         if y2 > bottom { bottom = y2 }
+-        // the rows whose centres it may cover, within the strip
+-        r0 = ceil(top - 0.5) as int
+-        r1 = ceil(bottom - 0.5) as int
++        // Include every row and column touched by the outermost sample.
++        max_offset = (grid - 0.5) / grid
++        min_offset = 0.5 / grid
++        r0 = ceil(top - max_offset) as int
++        r1 = ceil(bottom - min_offset) as int
+         if r0 < start { r0 = start }
+         if r1 > end { r1 = end }
+         if r0 < r1 {
+@@ -469,8 +516,8 @@
+             right = x0
+             if x1 > right { right = x1 }
+             if x2 > right { right = x2 }
+-            c0 = ceil(left - 0.5) as int
+-            c1 = ceil(right - 0.5) as int
++            c0 = ceil(left - max_offset) as int
++            c1 = ceil(right - min_offset) as int
+             if c0 < 0 { c0 = 0 }
+             if c1 > c.w { c1 = c.w }
+             area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+@@ -479,62 +526,68 @@
+             tl2 = top_left(x0, y0, x1, y1)
+             row = r0
+             while row < r1 {
+-                py = row + 0.5
+                 col = c0
+                 while col < c1 {
+-                    pxc = col + 0.5
+-                    // each weight the area of the triangle the pixel makes with an edge
+-                    e0 = (x2 - x1) * (py - y1) - (pxc - x1) * (y2 - y1)
+-                    e1 = (x0 - x2) * (py - y2) - (pxc - x2) * (y0 - y2)
+-                    e2 = (x1 - x0) * (py - y0) - (pxc - x0) * (y1 - y0)
+-                    inside = (e0 > 0.0 || (e0 == 0.0 && tl0)) && (e1 > 0.0 || (e1 == 0.0 && tl1)) && (e2 > 0.0 || (e2 == 0.0 && tl2))
+-                    if inside {
+-                        b0 = e0 / area
+-                        b1 = e1 / area
+-                        b2 = e2 / area
+-                        // as the depth target holds it, a single, so the same triangle
+-                        // drawn again passes the test it set
+-                        z = ((b0 * (tris[i0 + 2] as float) + b1 * (tris[i1 + 2] as float) + b2 * (tris[i2 + 2] as float)) as f32) as float
+-                        at_px = row * c.w + col
+-                        if z >= 0.0 && z <= 1.0 && z <= (zb[at_px] as float) {
+-                            o = at_px * 4
+-                            if d.p.flat_rgb {
+-                                px[o] = unorm(tris[i0 + SV] as float) as byte
+-                                px[o + 1] = unorm(tris[i0 + SV + 1] as float) as byte
+-                                px[o + 2] = unorm(tris[i0 + SV + 2] as float) as byte
+-                                px[o + 3] = 255 as byte
+-                                zb[at_px] = z as f32
+-                            } else {
+-                                iw = b0 * (tris[i0 + 3] as float) + b1 * (tris[i1 + 3] as float) + b2 * (tris[i2 + 3] as float)
+-                                k = 0
+-                                while k < d.p.vary {
+-                                    v = b0 * (tris[i0 + SV + k] as float) + b1 * (tris[i1 + SV + k] as float) + b2 * (tris[i2 + SV + k] as float)
+-                                    vs[k] = (v / iw) as f32
+-                                    k = k + 1
+-                                }
+-                                killed[0] = 0
+-                                call(pixel, vary, pxc, py, kill, out)
+-                                if killed[0] == 0 {
+-                                    a = rgba[3] as float
+-                                    if d.over {
+-                                        if a < 0.0 { a = 0.0 }
+-                                        if a > 1.0 { a = 1.0 }
++                    sy = 0
++                    while sy < grid {
++                        py = row + (sy + 0.5) / grid
++                        sx = 0
++                        while sx < grid {
++                            pxc = col + (sx + 0.5) / grid
++                            // Each weight is the area of the triangle made with an edge.
++                            e0 = (x2 - x1) * (py - y1) - (pxc - x1) * (y2 - y1)
++                            e1 = (x0 - x2) * (py - y2) - (pxc - x2) * (y0 - y2)
++                            e2 = (x1 - x0) * (py - y0) - (pxc - x0) * (y1 - y0)
++                            inside = (e0 > 0.0 || (e0 == 0.0 && tl0)) && (e1 > 0.0 || (e1 == 0.0 && tl1)) && (e2 > 0.0 || (e2 == 0.0 && tl2))
++                            if inside {
++                                b0 = e0 / area
++                                b1 = e1 / area
++                                b2 = e2 / area
++                                z = ((b0 * (tris[i0 + 2] as float) + b1 * (tris[i1 + 2] as float) + b2 * (tris[i2 + 2] as float)) as f32) as float
++                                at_px = (row * c.w + col) * sample_count + sy * grid + sx
++                                if z >= 0.0 && z <= 1.0 && z <= (zb[at_px] as float) {
++                                    o = at_px * 4
++                                    if d.p.flat_rgb {
++                                        px[o] = unorm(tris[i0 + SV] as float) as byte
++                                        px[o + 1] = unorm(tris[i0 + SV + 1] as float) as byte
++                                        px[o + 2] = unorm(tris[i0 + SV + 2] as float) as byte
++                                        px[o + 3] = 255 as byte
++                                        zb[at_px] = z as f32
++                                    } else {
++                                        iw = b0 * (tris[i0 + 3] as float) + b1 * (tris[i1 + 3] as float) + b2 * (tris[i2 + 3] as float)
+                                         k = 0
+-                                        while k < 3 {
+-                                            dst = (px[o + k] as int) / 255.0
+-                                            px[o + k] = unorm((rgba[k] as float) * a + dst * (1.0 - a)) as byte
++                                        while k < d.p.vary {
++                                            v = b0 * (tris[i0 + SV + k] as float) + b1 * (tris[i1 + SV + k] as float) + b2 * (tris[i2 + SV + k] as float)
++                                            vs[k] = (v / iw) as f32
+                                             k = k + 1
+                                         }
+-                                    } else {
+-                                        px[o] = unorm(rgba[0] as float) as byte
+-                                        px[o + 1] = unorm(rgba[1] as float) as byte
+-                                        px[o + 2] = unorm(rgba[2] as float) as byte
++                                        killed[0] = 0
++                                        call(pixel, vary, pxc, py, kill, out)
++                                        if killed[0] == 0 {
++                                            a = rgba[3] as float
++                                            if d.over {
++                                                if a < 0.0 { a = 0.0 }
++                                                if a > 1.0 { a = 1.0 }
++                                                k = 0
++                                                while k < 3 {
++                                                    dst = (px[o + k] as int) / 255.0
++                                                    px[o + k] = unorm((rgba[k] as float) * a + dst * (1.0 - a)) as byte
++                                                    k = k + 1
++                                                }
++                                            } else {
++                                                px[o] = unorm(rgba[0] as float) as byte
++                                                px[o + 1] = unorm(rgba[1] as float) as byte
++                                                px[o + 2] = unorm(rgba[2] as float) as byte
++                                            }
++                                            px[o + 3] = unorm(rgba[3] as float) as byte
++                                            zb[at_px] = z as f32
++                                        }
+                                     }
+-                                    px[o + 3] = unorm(rgba[3] as float) as byte
+-                                    zb[at_px] = z as f32
+                                 }
+                             }
++                            sx++
+                         }
++                        sy++
+                     }
+                     col = col + 1
+                 }
+@@ -572,6 +625,7 @@
+     d.kills = calloc(workers as long, 4)
+     jobs.parallel_for(rows_block, c.h, STRIP, (&d) as ptr)
+     c.drawn = c.drawn + d.count
++    c.resolved = false
+     free(d.clip)
+     free(d.tris)
+     free(d.scratch)

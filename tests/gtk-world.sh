@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Run under a private X11 display, e.g. xvfb-run -a bash tests/gtk-world.sh.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sandbox=$(mktemp -d "${TMPDIR:-/tmp}/voxel-gtk-test.XXXXXX")
+export VOXEL_WORLD="$sandbox/default.json" GDK_BACKEND=x11
+unset VOXEL_IMPORT WAYLAND_DISPLAY GTK_IM_MODULE
+legacy="$sandbox/widgets.json"
+saved="$sandbox/import.json"
+cat >"$legacy" <<'JSON'
+{"animationLevel":"none","widgets":[{"id":"one","style":"voxel-block-grass","screen":"Internal","x":119.4,"y":210,"scale":3.6},{"id":"two","style":"voxel-clock","screen":"External","x":419.25,"y":10,"scale":1.0}]}
+JSON
+cp "$legacy" "$sandbox/original.json"
+
+./build/voxel >"$sandbox/app.log" 2>&1 &
+app_pid=$!
+cleanup() {
+    local result=$?
+    kill "$app_pid" 2>/dev/null || true
+    wait "$app_pid" 2>/dev/null || true
+    if ((result != 0)); then printf 'GTK test files: %s\n' "$sandbox" >&2; fi
+}
+trap cleanup EXIT
+find_window() {
+    local title="$1"
+    local id
+    id=$(timeout 10 xdotool search --sync --onlyvisible --name "^$title$" | head -1)
+    test -n "$id"
+    printf '%s\n' "$id"
+}
+click() {
+    xdotool mousemove --window "$main" "$1" "$2" click 1
+}
+check_world() {
+    python3 - "$VOXEL_WORLD" "$1" "${2:-}" <<'PY'
+import json
+import sys
+import time
+
+path, expected_style, expected_y = sys.argv[1:]
+deadline = time.monotonic() + 5.0
+last = None
+while time.monotonic() < deadline:
+    try:
+        with open(path) as f:
+            world = json.load(f)
+        last = world["pieces"][-1] if world["pieces"] else None
+        if (last is not None and last["style"] == expected_style and
+                (expected_y == "" or last["y"] == int(expected_y))):
+            break
+    except (OSError, json.JSONDecodeError):
+        pass
+    time.sleep(0.05)
+else:
+    raise AssertionError((expected_style, expected_y, last))
+PY
+}
+main=$(find_window Voxel)
+xdotool windowfocus "$main"
+sleep 0.5
+
+# Start from Grass, advance once, switch to Trees and advance to Oak.
+# Return on the focused preview must place the same object it shows.
+click 966 292
+xdotool key Down sleep 0.15 key Right sleep 0.15 key Return
+check_world voxel-tree-oak
+
+# X11's top-level window includes the title bar, so this lands at the Raise
+# button's window-content centre after the decoration offset.
+click 134 30
+check_world voxel-tree-oak 1
+
+xdotool key ctrl+o
+chooser=$(find_window 'Open a Voxel world')
+xdotool windowfocus "$chooser" key ctrl+l sleep 0.2 type --clearmodifiers "$legacy"
+xdotool key Return
+destination=$(find_window 'Save imported world as')
+sleep 0.4
+xdotool windowfocus "$destination" key ctrl+a
+xdotool type --clearmodifiers "$saved"
+xdotool key Return
+for attempt in {1..50}; do
+    if test -s "$saved"; then break; fi
+    sleep 0.1
+done
+cmp "$legacy" "$sandbox/original.json"
+python3 - "$saved" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    w = json.load(f)
+assert w["version"] == 3 and w["animationLevel"] == "none", w
+assert w["screens"] == ["Internal", "External"], w
+assert [(p["id"], p["screen"]) for p in w["pieces"]] == [("one", "Internal"), ("two", "External")], w
+PY
+echo "GTK catalog keyboard, vector toolbar click, and imported world dialogs passed."

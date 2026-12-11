@@ -1,0 +1,139 @@
+import std.json
+import catalog
+import world
+import world(World, Pose)
+
+exports(dispatch)
+
+truth(value: bool) -> string {
+    if value { return "true" }
+    return "false"
+}
+
+arguments_are(args: ptr, kinds: int[]) -> bool {
+    if json.json_array_size(args) != kinds.len { return false }
+    for (i = 0; i < kinds.len; i++) {
+        if json.json_type(json.json_array_get_raw(args, i)) != kinds[i] { return false }
+    }
+    return true
+}
+
+place(w: *World, args: ptr) -> (string, string) {
+    if !arguments_are(args, [json.JSON_STRING, json.JSON_NUMBER, json.JSON_NUMBER, json.JSON_NUMBER, json.JSON_NUMBER]) {
+        return "null", "VOXEL_PLACE expects a style and four numbers (x, y, z, size)"
+    }
+    style, _ = json.get_string(json.json_array_get_raw(args, 0))
+    if style == "rock" { style = "block-stone" }
+    kind = catalog.find(style)
+    if kind < 0 { return "null", "Unknown Voxel style: ${style}" }
+    x = json.json_get_number(json.json_array_get_raw(args, 1))
+    level = json.json_array_get_raw(args, 2)
+    y = json.json_get_int(level)
+    z = json.json_get_number(json.json_array_get_raw(args, 3))
+    size = json.json_get_number(json.json_array_get_raw(args, 4))
+    if json.json_is_integer(level) == 0 { return "null", "Voxel elevation must be an integer" }
+    scale = size * catalog.default_scale(kind)
+    if scale < 0.6 || scale > 5.0 { return "null", "Size is outside the catalog item's scale range" }
+    part = world.place(w, kind, world.pose(world.cell(x, y, z), y), size)
+    if part == null { return "null", "" }
+    id = json.str(part.id)
+    defer json.json_free(id)
+    return json.encode(id)
+}
+
+select_piece(w: *World, args: ptr) -> (string, string) {
+    if !arguments_are(args, [json.JSON_STRING, json.JSON_BOOL]) {
+        return "null", "VOXEL_SELECT expects a piece ID and a Boolean island flag"
+    }
+    id, _ = json.get_string(json.json_array_get_raw(args, 0))
+    p = world.find_piece(w, id)
+    if p == null { return "false", "" }
+    cluster = json.json_get_bool(json.json_array_get_raw(args, 1)) != 0
+    world.select(w, p, cluster)
+    return "true", ""
+}
+
+pose_value(p: Pose) -> ptr {
+    obj = json.obj()
+    _ = json.set(obj, "x", json.num(p.cell.x))
+    _ = json.set(obj, "y", json.from_int(p.cell.y))
+    _ = json.set(obj, "z", json.num(p.cell.z))
+    _ = json.set(obj, "bottom", json.num(p.bottom))
+    return obj
+}
+
+animal_state(w: *World, args: ptr) -> (string, string) {
+    if !arguments_are(args, [json.JSON_STRING]) {
+        return "null", "VOXEL_ANIMAL expects a piece ID"
+    }
+    id, _ = json.get_string(json.json_array_get_raw(args, 0))
+    p = world.find_piece(w, id)
+    if p == null || !catalog.is_animal(p.kind) { return "null", "" }
+    obj = json.obj()
+    defer json.json_free(obj)
+    _ = json.set(obj, "position", pose_value(p.from_pose))
+    _ = json.set(obj, "destination", pose_value(p.to_pose))
+    _ = json.set(obj, "walking", json.boolean(if p.walking { 1 } else { 0 }))
+    _ = json.set(obj, "progress", json.num(p.progress))
+    _ = json.set(obj, "pecking", json.boolean(if p.peck > 0.0 { 1 } else { 0 }))
+    _ = json.set(obj, "sitting", json.boolean(if p.sitting { 1 } else { 0 }))
+    return json.encode(obj)
+}
+
+move(w: *World, args: ptr) -> (string, string) {
+    if !arguments_are(args, [json.JSON_NUMBER, json.JSON_NUMBER, json.JSON_NUMBER, json.JSON_NUMBER]) {
+        return "null", "VOXEL_MOVE expects four numbers (dx, dy, dz, quarter turn)"
+    }
+    dx = json.json_get_number(json.json_array_get_raw(args, 0))
+    level = json.json_array_get_raw(args, 1)
+    dy = json.json_get_int(level)
+    dz = json.json_get_number(json.json_array_get_raw(args, 2))
+    rotation = json.json_array_get_raw(args, 3)
+    turn = json.json_get_int(rotation)
+    if json.json_is_integer(level) == 0 || json.json_is_integer(rotation) == 0 || turn < -1 || turn > 1 {
+        return "null", "Rise must be an integer and the quarter turn must be -1, 0, or 1"
+    }
+    return truth(world.transform(w, dx, dy, dz, turn)), ""
+}
+
+set_animation(w: *World, args: ptr) -> (string, string) {
+    if !arguments_are(args, [json.JSON_STRING]) {
+        return "null", "VOXEL_SET_ANIMATION expects none, low, or high"
+    }
+    level, _ = json.get_string(json.json_array_get_raw(args, 0))
+    if level == "off" { level = "none" }
+    profile = -1
+    if level == "none" { profile = 0 }
+    if level == "low" { profile = 1 }
+    if level == "high" { profile = 2 }
+    if profile < 0 { return "null", "Animation level must be none, low, or high" }
+    world.set_profile(w, profile)
+    return "true", ""
+}
+
+dispatch(w: *World, name: string, args: ptr) -> (string, string) {
+    if name == "VOXEL_PLACE" { return place(w, args) }
+    if name == "VOXEL_SELECT" { return select_piece(w, args) }
+    if name == "VOXEL_ANIMAL" { return animal_state(w, args) }
+    if name == "VOXEL_MOVE" { return move(w, args) }
+    if name == "VOXEL_SET_ANIMATION" { return set_animation(w, args) }
+    if name == "VOXEL_REMOVE" && json.json_array_size(args) == 1 {
+        if !arguments_are(args, [json.JSON_STRING]) {
+            return "null", "VOXEL_REMOVE expects a piece ID"
+        }
+        id, _ = json.get_string(json.json_array_get_raw(args, 0))
+        return truth(world.remove_id(w, id)), ""
+    }
+    if name == "VOXEL_RESIZE" {
+        if !arguments_are(args, [json.JSON_NUMBER]) { return "null", "VOXEL_RESIZE expects a number" }
+        return truth(world.resize_to(w, json.json_get_number(json.json_array_get_raw(args, 0)))), ""
+    }
+    if json.json_array_size(args) == 0 {
+        if name == "VOXEL_CLEAR" { world.clear_pieces(w); return "true", "" }
+        if name == "VOXEL_LOCK" { return truth(world.toggle_lock(w)), "" }
+        if name == "VOXEL_REMOVE" { return truth(world.remove_selection(w)), "" }
+        if name == "VOXEL_NEXT_WORLD" { return truth(world.next_screen(w)), "" }
+        if name == "VOXEL_STATE" { return world.snapshot(w) }
+    }
+    return "null", "Unknown game function: ${name}"
+}

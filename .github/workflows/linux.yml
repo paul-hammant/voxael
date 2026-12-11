@@ -1,0 +1,110 @@
+name: Linux GTK and Wayland
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
+      AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
+      AE3D_REV: d8c3ef5c240d802bbbab6b9275d80b6fe0ed5e58
+      AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+      REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl git libepoxy-dev libgtk-4-dev \
+            imagemagick pkg-config python3-pil weston xauth xdotool xvfb
+          sudo apt-get install -y gcc-mingw-w64-x86-64 fonts-wine
+          sudo apt-get install -y --no-install-recommends wine
+
+      - name: Check out pinned dependencies and install Aether 0.979.0
+        run: |
+          deps="$RUNNER_TEMP/voxel-deps"
+          mkdir -p "$deps"
+          git clone --no-checkout https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"
+          git -C "$deps/aether-ui" checkout --detach "$AETHER_UI_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
+          git -C "$deps/ae3d" checkout --detach "$AE3D_REV"
+          git -C "$deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch"
+          git -C "$deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch"
+          git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
+          test "$(git -C "$deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$deps/rexxae"
+          git -C "$deps/rexxae" checkout --detach "$REXXAE_REV"
+
+          curl -fsSL "https://raw.githubusercontent.com/aether-lang-dev/aether/$AETHER_REV/get.sh" \
+            -o "$RUNNER_TEMP/get-aether.sh"
+          PREFIX="$RUNNER_TEMP/aether" sh "$RUNNER_TEMP/get-aether.sh" v0.979.0
+          echo "AETHER_AE=$RUNNER_TEMP/aether/bin/ae" >> "$GITHUB_ENV"
+          echo "AETHER_UI_ROOT=$deps/aether-ui" >> "$GITHUB_ENV"
+          echo "AE3D_ROOT=$deps/ae3d" >> "$GITHUB_ENV"
+          echo "REXXAE_ROOT=$deps/rexxae" >> "$GITHUB_ENV"
+          echo "AETHER_CACHE_DIR=$RUNNER_TEMP/aether-cache" >> "$GITHUB_ENV"
+
+      - name: Build Linux GTK app, driver, and RexxAE runner
+        run: |
+          ./build.sh
+          AETHER_UI_WITH_DRIVER=1 ./build.sh
+          ./build-script.sh
+
+      - name: Run GTK gameplay and legacy-save regressions
+        run: |
+          python3 tests/ui-driver.py build/voxel-test --live-rexx
+          VOXEL_TEST_RENDER_SCALE=1 python3 tests/ui-driver.py build/voxel-test
+          python3 tests/legacy-autodiscovery.py
+          python3 tests/theme-appearance.py
+          python3 tests/script-world.py
+
+      - name: Run full gameplay suite on CPU-only Wayland
+        run: |
+          python3 tests/wayland-driver.py build/voxel-test
+          VOXEL_RENDER_SCALE=1 VOXEL_RENDER_THREADS=1 python3 tests/wayland-driver.py build/voxel-test
+          python3 tests/wayland-visible.py
+          python3 tests/wayland-production.py
+          VOXEL_RENDER_SCALE=2 python3 tests/wayland-production.py
+          VOXEL_RENDER_SCALE=3 python3 tests/wayland-production.py
+
+      - name: Run rendered and native GTK interaction regressions
+        run: |
+          ./tests/build-rustle.sh
+          ./build/test-rustle
+          xvfb-run -a -s '-screen 0 1366x900x24' env GDK_BACKEND=x11 python3 tests/block-visual.py
+          xvfb-run -a -s '-screen 0 1366x900x24' env GDK_BACKEND=x11 python3 tests/animation-visual.py
+          xvfb-run -a -s '-screen 0 1366x900x24' env GDK_BACKEND=x11 python3 tests/clock-visual.py
+          xvfb-run -a -s '-screen 0 1366x900x24' env GDK_BACKEND=x11 \
+            VOXEL_RENDER_THREADS=1 VOXEL_TEST_RENDER_SCALE=1 \
+            python3 tests/ui-driver.py build/voxel-test --visible-gameplay
+          xvfb-run -a bash tests/gtk-world.sh
+          xvfb-run -a python3 tests/modifier-drag.py
+
+      - name: Run world, catalog, cloud, and command regressions
+        run: |
+          "$AETHER_AE" build tests/world.ae --quick -o build/test-world
+          VOXEL_WORLD= XDG_STATE_HOME= ./build/test-world "$RUNNER_TEMP/voxel-world.json"
+          python3 tests/catalog-parity.py
+          python3 tests/cloud-parity.py
+          python3 tests/command-client.py
+
+      - name: Cross-build and exercise Win32 under Wine
+        run: |
+          VOXEL_TARGET=x86_64-windows ./build.sh
+          VOXEL_TARGET=x86_64-windows AETHER_UI_WITH_DRIVER=1 ./build.sh
+          VOXEL_TARGET=x86_64-windows ./build-script.sh
+          VOXEL_TEST_RENDER_SCALE=3 python3 tests/ui-driver.py --wine --live-rexx
+          xvfb-run -a env VOXEL_TEST_RENDER_SCALE=3 python3 tests/win32-production.py
+          xvfb-run -a env VOXEL_TEST_RENDER_SCALE=3 python3 tests/win32-visible.py
+          xvfb-run -a python3 tests/win32-dialogs.py build/voxel-test.exe

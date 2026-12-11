@@ -1,0 +1,79 @@
+name: FreeBSD GTK
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
+      AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
+      AE3D_REV: d8c3ef5c240d802bbbab6b9275d80b6fe0ed5e58
+      AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+      REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test on FreeBSD 15.0
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.0"
+          envs: AETHER_REV AETHER_UI_REV AE3D_REV AEPHYSICS_REV REXXAE_REV
+          prepare: |
+            pkg install -y bash curl git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
+          run: |
+            set -eu
+            Xvfb :99 -screen 0 1366x900x24 >/tmp/voxel-xvfb.log 2>&1 &
+            xvfb_pid=$!
+            trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT HUP INT TERM
+            sleep 2
+            if ! kill -0 "$xvfb_pid"; then cat /tmp/voxel-xvfb.log; exit 1; fi
+            export DISPLAY=:99
+            deps="$HOME/voxel-deps"
+            mkdir -p "$deps"
+            git clone https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"
+            git -C "$deps/aether-ui" checkout --detach "$AETHER_UI_REV"
+            git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
+            git -C "$deps/ae3d" checkout --detach "$AE3D_REV"
+            git -C "$deps/ae3d" apply "$(pwd)/build-support/ae3d-flat-rgb.patch"
+            git -C "$deps/ae3d" apply "$(pwd)/build-support/ae3d-sample-grid.patch"
+            git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
+            test "$(git -C "$deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
+            git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$deps/rexxae"
+            git -C "$deps/rexxae" checkout --detach "$REXXAE_REV"
+
+            curl -fsSL "https://raw.githubusercontent.com/aether-lang-dev/aether/$AETHER_REV/get.sh" \
+              -o "$HOME/get-aether.sh"
+            PREFIX="$HOME/aether" sh "$HOME/get-aether.sh" v0.979.0
+            export AETHER_AE="$HOME/aether/bin/ae"
+            export AETHER_UI_ROOT="$deps/aether-ui"
+            export AE3D_ROOT="$deps/ae3d"
+            export REXXAE_ROOT="$deps/rexxae"
+            export AETHER_CACHE_DIR="$HOME/aether-cache"
+
+            ./build.sh
+            AETHER_UI_WITH_DRIVER=1 ./build.sh
+            ./build-script.sh
+            python3 tests/ui-driver.py build/voxel-test
+            bash tests/gtk-world.sh
+            python3.12 tests/native-window.py build/voxel-test
+            python3 tests/legacy-autodiscovery.py
+            python3 tests/theme-appearance.py
+            python3.12 tests/block-visual.py
+            python3.12 tests/animation-visual.py
+            python3.12 tests/clock-visual.py
+            python3 tests/script-world.py
+            "$AETHER_AE" build tests/world.ae --quick -o build/test-world
+            VOXEL_WORLD= XDG_STATE_HOME= ./build/test-world "$HOME/voxel-world.json"
+            python3 tests/catalog-parity.py
+            python3 tests/cloud-parity.py
+            python3.12 tests/command-client.py

@@ -1,0 +1,91 @@
+name: Windows MSYS2
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
+      AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
+      AE3D_REV: d8c3ef5c240d802bbbab6b9275d80b6fe0ed5e58
+      AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+      REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
+      VOXEL_TEST_RENDER_SCALE: 3
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up native MinGW-w64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-pillow
+            pkg-config
+            make
+            bc
+            git
+            curl
+
+      - name: Check out pinned native dependencies
+        run: |
+          deps="$(cygpath -u "$RUNNER_TEMP")/voxel-deps"
+          mkdir -p "$deps"
+          git clone --no-checkout https://github.com/aether-lang-dev/aether.git "$deps/aether"
+          git -C "$deps/aether" checkout --detach "$AETHER_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"
+          git -C "$deps/aether-ui" checkout --detach "$AETHER_UI_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
+          git -C "$deps/ae3d" checkout --detach "$AE3D_REV"
+          git -C "$deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch"
+          git -C "$deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch"
+          git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
+          test "$(git -C "$deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$deps/rexxae"
+          git -C "$deps/rexxae" checkout --detach "$REXXAE_REV"
+
+      - name: Build and exercise native Win32 app and gameplay runner
+        run: |
+          set -eu
+          deps="$(cygpath -u "$RUNNER_TEMP")/voxel-deps"
+          aether="$deps/aether"
+          (cd "$aether" && make -j4 compiler ae stdlib)
+          export AETHER_AE="$aether/build/ae.exe"
+          export AETHER_UI_ROOT="$deps/aether-ui"
+          export AE3D_ROOT="$deps/ae3d"
+          export REXXAE_ROOT="$deps/rexxae"
+          export AETHER_CACHE_DIR="$PWD/build/aether-cache"
+
+          ./build.sh
+          AETHER_UI_WITH_DRIVER=1 ./build.sh
+          ./build-script.sh
+          python tests/ui-driver.py build/voxel-test.exe --live-rexx
+          python tests/native-window.py build/voxel-test.exe
+          python tests/legacy-autodiscovery.py
+          python tests/theme-appearance.py
+          VOXEL_TEST_EXE=build/voxel-test.exe python tests/block-visual.py
+          VOXEL_TEST_EXE=build/voxel-test.exe python tests/animation-visual.py
+          VOXEL_TEST_EXE=build/voxel-test.exe python tests/clock-visual.py
+          python tests/script-world.py
+          "$AETHER_AE" build tests/world.ae --quick -o build/test-world.exe
+          VOXEL_WORLD= XDG_STATE_HOME= ./build/test-world.exe "$(cygpath -u "$RUNNER_TEMP")/voxel-world.json"
+          python tests/catalog-parity.py
+          python tests/cloud-parity.py
+          python tests/command-client.py

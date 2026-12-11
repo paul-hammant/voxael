@@ -1,0 +1,181 @@
+import std.fs
+import std.json
+import std.math
+import std.os
+import std.string
+import std.path
+import gameplay
+import rexxae
+import wildlife
+import world
+import world(World)
+
+// Terminal states and requests from the RexxAE embedding API.
+const REXX_ERROR = -1
+const REXX_DONE = 0
+const REXX_SAY = 1
+const REXX_COMMAND = 2
+const REXX_RUNNABLE = 3
+const REXX_FUNCTION = 4
+
+advance(w: *World, arg: ptr) -> (string, string) {
+    ticks = json.json_get_int(arg)
+    if json.json_is_integer(arg) == 0 || ticks < 0 || ticks > 1200 {
+        return "null", "VOXEL_ADVANCE expects between 0 and 1200 whole ticks"
+    }
+    for (i = 0; i < ticks; i++) { _ = wildlife.step(w, 0.05) }
+    return "${ticks}", ""
+}
+
+dispatch(w: *World, name: string, args: ptr) -> (string, string) {
+    if name == "VOXEL_ADVANCE" { return advance(w, json.json_array_get_raw(args, 0)) }
+    return gameplay.dispatch(w, name, args)
+}
+
+live_dispatch(directory: string, name: string, args: string) -> (string, string) {
+    if name == "VOXEL_ADVANCE" {
+        return "null", "VOXEL_ADVANCE is only available in an offline world script"
+    }
+    stem = "command-${os.now_unix_ms()}-${os.getpid()}-${os.now_monotonic_ns()}"
+    request = path.join(directory, "${stem}.request.json")
+    temporary = "${request}.tmp"
+    reply_file = "${request}.reply"
+    payload = "{\"action\":\"${name}\",\"args\":${args}}"
+    if fs.write_atomic(temporary, string.bytes(payload)) != "" {
+        return "null", "Could not publish live gameplay command"
+    }
+    if fs.rename(temporary, request) != "" {
+        _ = fs.unlink(temporary)
+        return "null", "Could not queue live gameplay command"
+    }
+    deadline = os.now_monotonic_ms() + 30000
+    for (;;) {
+        response, read_error = fs.read(reply_file)
+        if read_error == "" {
+            _ = fs.unlink(reply_file)
+            result, parse_error = json.parse(response)
+            if parse_error != "" { return "null", "Voxel returned an invalid live command reply" }
+            value = json.json_object_get_raw(result, "value")
+            error_value = json.json_object_get_raw(result, "error")
+            error, _ = json.get_string(error_value)
+            readonly = name == "VOXEL_STATE" || name == "VOXEL_ANIMAL"
+            saved = json.json_get_bool(json.json_object_get_raw(result, "saved")) != 0
+            if error == "" && !readonly && !saved {
+                error = "Voxel did not confirm that the world was saved"
+            }
+            encoded, encode_error = json.encode(value)
+            json.json_free(result)
+            if encode_error != "" { return "null", "Could not decode live gameplay result" }
+            return encoded, error
+        }
+        if os.now_monotonic_ms() >= deadline {
+            // Removing an unclaimed request cancels it. If the app has already
+            // claimed it, preserve the files so the caller can inspect outcome.
+            if fs.rename(request, "${request}.cancelled") == "" {
+                _ = fs.unlink("${request}.cancelled")
+                return "null", "Voxel did not claim the live command before timeout; request cancelled"
+            }
+            return "null", "Live command timed out after claim; inspect the Voxel world state"
+        }
+        sleep(25)
+    }
+}
+
+reply_to_script(w: *World, ctx: ptr, live_directory: string) -> bool {
+    name = string.from_cstr(rexxae.rexxae_function(ctx))
+    args_json = string.from_cstr(rexxae.rexxae_arguments_json(ctx))
+    args, parse_error = json.parse(args_json)
+    if parse_error != "" { return rexxae.rexxae_reply_value(ctx, "null", parse_error) == 0 }
+    defer json.json_free(args)
+    value = ""
+    error = ""
+    if live_directory != "" {
+        value, error = live_dispatch(live_directory, name, args_json)
+    } else {
+        value, error = dispatch(w, name, args)
+    }
+    return rexxae.rexxae_reply_value(ctx, value, error) == 0
+}
+
+run(w: *World, source: string, live_directory: string) -> int {
+    ctx = rexxae.rexxae_create(source)
+    if ctx == null { println("RexxAE could not create a script context"); return 1 }
+    defer rexxae.rexxae_destroy(ctx)
+    names = ["VOXEL_PLACE", "VOXEL_SELECT", "VOXEL_MOVE", "VOXEL_RESIZE",
+        "VOXEL_LOCK", "VOXEL_REMOVE", "VOXEL_NEXT_WORLD", "VOXEL_STATE",
+        "VOXEL_CLEAR", "VOXEL_SET_ANIMATION", "VOXEL_ADVANCE", "VOXEL_ANIMAL"]
+    arities = [5, 2, 4, 1, 0, 0, 0, 0, 0, 1, 1, 1]
+    for (i = 0; i < names.len; i++) {
+        minimum = arities[i]
+        maximum = arities[i]
+        // Service-style direct removal can name a piece ID; the zero-arg
+        // form still removes the current selection through gameplay rules.
+        if names[i] == "VOXEL_REMOVE" { maximum = 1 }
+        if rexxae.rexxae_register_function(ctx, names[i], minimum, maximum) != 0 {
+            println("RexxAE could not register ${names[i]}")
+            return 1
+        }
+    }
+    for (i = 0; i < 10000; i++) {
+        status = rexxae.rexxae_step(ctx, 128)
+        if status == REXX_DONE { return rexxae.rexxae_exit_code(ctx) }
+        if status == REXX_SAY { println(string.from_cstr(rexxae.rexxae_text(ctx))); continue }
+        if status == REXX_RUNNABLE { continue }
+        if status == REXX_FUNCTION && reply_to_script(w, ctx, live_directory) { continue }
+        if status == REXX_ERROR {
+            line = rexxae.rexxae_line(ctx)
+            detail = string.from_cstr(rexxae.rexxae_error(ctx))
+            println("RexxAE line ${line}: ${detail}")
+        } else if status == REXX_COMMAND {
+            println("RexxAE line ${rexxae.rexxae_line(ctx)}: ADDRESS commands are unavailable in Voxel")
+        } else {
+            println("RexxAE stopped at status ${status}")
+        }
+        return 1
+    }
+    println("Voxel script exceeded its execution budget")
+    return 1
+}
+
+execute() -> int {
+    first = os.args_get(1)
+    live_directory = ""
+    script = first
+    file = os.args_get(2)
+    if first == "--live" {
+        live_directory = os.args_get(2)
+        script = os.args_get(3)
+        file = ""
+        if live_directory == "" || script == "" || os.args_get(4) != "" {
+            println("Usage: voxel-script --live <command-directory> <script.rexx>")
+            return 2
+        }
+    } else if script == "" || file == "" || os.args_get(3) != "" {
+        println("Usage: voxel-script <script.rexx> <world.json> | --live <command-directory> <script.rexx>")
+        return 1
+    }
+    source, read_error = fs.read(script)
+    if read_error != "" { println(read_error); return 1 }
+    math.random_seed(1)
+    if live_directory != "" {
+        // A live script always runs against the world's current saved state;
+        // the app owns loading and persistence for this mode.
+        w = world.new()
+        defer world.dispose(w)
+        return run(w, source, live_directory)
+    }
+    w = world.new()
+    defer world.dispose(w)
+    load_error = world.load(w, file)
+    if load_error != "" && load_error != "missing" {
+        println("Could not open the Voxel world: ${load_error}")
+        return 1
+    }
+    code = run(w, source, "")
+    if code != 0 { return code }
+    error = world.save(w, file)
+    if error != "" { println("Could not save the Voxel world: ${error}"); return 1 }
+    return 0
+}
+
+main() { os.exit(execute()) }

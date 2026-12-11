@@ -1,0 +1,1589 @@
+import std.math
+import std.heap
+import std.fs
+import std.path
+import std.os
+import std.string
+import std.json
+import ui
+import ui(Widget)
+import world
+import wildlife
+import world(World, Cell, Pose, Piece)
+import catalog
+import gameplay
+import toolbar
+import handles
+import diorama
+import diorama(View, Hit)
+import ae3d.jobs
+
+extern voxel_canvas_pointer(handle: Widget, x: ptr, y: ptr) -> int
+
+const SETTINGS = 5
+const SWATCH_COLUMNS = 4
+
+struct Swatch {
+    canvas: int
+    width: int
+    height: int
+    focused: bool
+}
+
+struct FileStamp {
+    exists: bool
+    dev: long
+    ino: long
+    size: long
+    mtime_ns: long
+}
+
+struct App {
+    world: *World
+    view: *View
+    preview: *View
+    file: string
+    legacy_file: string
+    file_stamp: FileStamp
+    file_stamp_known: bool
+    status: Widget
+    tool: Widget
+    profile: Widget
+    screen_label: Widget
+    catalog_pages: Widget[6]
+    catalog_tabs: Widget[6]
+    profile_buttons: Widget[3]
+    quality_buttons: Widget[3]
+    quality_label: Widget
+    swatches: Swatch[29]
+    preview_navigation: Widget
+    preview_label: Widget
+    settings_focus: Widget
+    stage_button: Widget
+    catalog_group: int
+    catalog_kind: int
+    preview_tick: long
+    preview_started: long
+    preview_feedback: int
+    split_view: Widget
+    split_position: int
+    split_width: int
+    brush: int
+    cluster: bool
+    halt_save: bool
+    pending: bool
+    reset_kind: int
+    dragging: int
+    drag_origin: Pose
+    drag_size: float
+    snapped: bool
+    drag_started: bool
+    fitted: bool
+    last_x: float
+    last_y: float
+    pointer_x: float
+    pointer_y: float
+    pointer_inside: bool
+    hover_until: long
+    hover_timer: int
+    headless: bool
+    last_tick: long
+    next_tick: long
+    last_second: long
+    animation_timer: int
+    rustle_active: bool
+    command_dir: string
+    command_timer: int
+    dialog_depth: int
+}
+
+status(app: *App, detail: string) { _ = ui.set_text(app.status, detail) }
+
+render_worker_count() -> int {
+    // jobs counts the calling thread; cap the tested pool size at four, and
+    // do not create more participants than this machine has online CPUs.
+    // A user can further cap it when a container's CPU quota is below the
+    // host CPU count reported by the operating system.
+    override = os.os_getenv("VOXEL_RENDER_THREADS")
+    if override != null && override != "" {
+        requested, err = string.to_int(string.trim(override))
+        if err == "" && requested >= 1 && requested <= 4 { return requested as int }
+    }
+    cores = os.cpu_count()
+    if cores < 1 { return 1 }
+    if cores > 4 { return 4 }
+    return cores
+}
+
+render_settings_file() -> string {
+    override = os.os_getenv("VOXEL_SETTINGS")
+    if override != null && override != "" { return override }
+    base = world.default_state_dir()
+    if base != "" { return path.join(base, "settings.json") }
+    return "voxel-settings.json"
+}
+
+restore_render_quality(app: *App) {
+    // An explicit launch setting remains authoritative over the saved UI choice.
+    override = os.os_getenv("VOXEL_RENDER_SCALE")
+    if override != null && override != "" { return }
+    data, read_error = fs.read(render_settings_file())
+    if read_error != "" { return }
+    doc, parse_error = json.parse(data)
+    if parse_error != "" { return }
+    defer json.json_free(doc)
+    if json.json_object_has(doc, "renderScale") == 0 { return }
+    scale = json.json_get_int(json.json_object_get_raw(doc, "renderScale"))
+    if scale < 1 || scale > 3 { return }
+    _ = diorama.set_render_scale(app.view, scale)
+    _ = diorama.set_render_scale(app.preview, scale)
+}
+
+save_render_quality(scale: int) -> bool {
+    file = render_settings_file()
+    directory = path.dirname(file)
+    if directory != "" && fs.mkdir_p(directory) != "" { return false }
+    doc = json.obj()
+    defer json.json_free(doc)
+    _ = json.set(doc, "renderScale", json.num(scale as float))
+    data, encode_error = json.encode(doc)
+    if encode_error != "" { return false }
+    return fs.write_atomic(file, string.bytes(data)) == ""
+}
+
+read_file_stamp(file: string) -> (FileStamp, bool) {
+    stat, kind, _ = fs.stat(file, 1)
+    if kind == fs.KIND_OK {
+        return FileStamp { exists: true, dev: stat.dev, ino: stat.ino,
+            size: stat.size, mtime_ns: stat.mtime_ns }, true
+    }
+    if kind == fs.KIND_NOT_FOUND {
+        return FileStamp { exists: false, dev: 0, ino: 0, size: 0, mtime_ns: 0 }, true
+    }
+    return FileStamp { exists: false, dev: 0, ino: 0, size: 0, mtime_ns: 0 }, false
+}
+
+remember_file_stamp(app: *App) {
+    if app.file == "" { app.file_stamp_known = false; return }
+    stamp, ok = read_file_stamp(app.file)
+    if !ok { return }
+    app.file_stamp = stamp
+    app.file_stamp_known = true
+}
+
+same_file_stamp(left: FileStamp, right: FileStamp) -> bool {
+    if left.exists != right.exists { return false }
+    if !left.exists { return true }
+    return left.dev == right.dev && left.ino == right.ino && left.size == right.size &&
+        left.mtime_ns == right.mtime_ns
+}
+
+reload_external_file(app: *App) -> bool {
+    if app.file == "" { return false }
+    stamp, ok = read_file_stamp(app.file)
+    if !ok { return false }
+    if !app.file_stamp_known {
+        app.file_stamp = stamp
+        app.file_stamp_known = true
+        return false
+    }
+    if same_file_stamp(stamp, app.file_stamp) { return false }
+    // Defer while a pointer gesture or file dialog is active. Save paths check
+    // again before writing, so an external edit wins over a drag that had not
+    // reached its release callback yet.
+    if app.dragging != 0 || app.dialog_depth > 0 { return false }
+    app.file_stamp = stamp
+
+    if !stamp.exists {
+        world.clear(app.world)
+        app.pending = false
+        app.halt_save = false
+        app.reset_kind = 0
+        app.brush = -1
+        app.cluster = false
+        app.dragging = 0
+        app.view.dragging = false
+        app.view.placing = false
+        app.view.hover_id = ""
+        app.hover_until = 0
+        app.view.time = 0.0
+        app.view.wind_time = 0.0
+        app.view.rustle_id = ""
+        app.view.rustle = 0.0
+        app.rustle_active = false
+        app.last_tick = os.now_monotonic_ms()
+        show_tool(app)
+        display_screen(app)
+        display_profile(app)
+        center(app)
+        status(app, "World file removed; scene cleared")
+        return true
+    }
+
+    incoming = world.new()
+    defer world.dispose(incoming)
+    legacy, error = world.open(incoming, app.file, import_spacing())
+    if error != "" || legacy { return false }
+    current, current_error = world.snapshot(app.world)
+    replacement, replacement_error = world.snapshot(incoming)
+    if current_error != "" || replacement_error != "" || current == replacement { return false }
+
+    world.replace(app.world, incoming)
+    app.pending = false
+    app.halt_save = false
+    app.reset_kind = 0
+    app.brush = -1
+    app.cluster = false
+    app.dragging = 0
+    app.view.dragging = false
+    app.view.placing = false
+    app.view.hover_id = ""
+    app.hover_until = 0
+    app.view.time = 0.0
+    app.view.wind_time = 0.0
+    app.view.rustle_id = ""
+    app.view.rustle = 0.0
+    app.rustle_active = false
+    app.last_tick = os.now_monotonic_ms()
+    show_tool(app)
+    display_screen(app)
+    display_profile(app)
+    center(app)
+    refresh_preview(app)
+    status(app, "World reloaded from disk")
+    return true
+}
+
+import_spacing() -> float {
+    value = os.os_getenv("VOXEL_IMPORT_UI_SCALE")
+    if value == null || value == "" { return 1.0 }
+    scale, error = string.to_float(value)
+    if error != "" { return 0.0 }
+    return scale
+}
+
+same_path(left: string, right: string) -> bool {
+    if left == "" || right == "" { return false }
+    if left == right { return true }
+    a, _, err_a = fs.realpath(left)
+    b, _, err_b = fs.realpath(right)
+    return err_a == "" && err_b == "" && a == b
+}
+
+save_as(app: *App) -> bool {
+    app.dialog_depth++
+    defer { app.dialog_depth-- }
+    destination = ui.save_file("Save Voxel world as", "world.json")
+    if destination == "" { return false }
+    if same_path(destination, app.legacy_file) {
+        status(app, "Choose a different file to keep your original Quickshell world intact.")
+        return false
+    }
+    error = world.save(app.world, destination)
+    if error != "" {
+        status(app, "World not saved: ${error}")
+        return false
+    }
+    app.file = destination
+    remember_file_stamp(app)
+    app.pending = false
+    app.halt_save = false
+    status(app, "World saved")
+    return true
+}
+
+open_world(app: *App) {
+    app.dialog_depth++
+    defer { app.dialog_depth-- }
+    if app.pending {
+        save(app)
+        if app.pending && !save_as(app) { return }
+    }
+    directory = ""
+    if app.file != "" { directory = path.dirname(app.file) }
+    file = ui.open_file("Open a Voxel world", directory)
+    if file == "" { return }
+    incoming = world.new()
+    defer world.dispose(incoming)
+    legacy, error = world.open(incoming, file, import_spacing())
+    if error != "" {
+        status(app, "World could not be opened: ${error}")
+        return
+    }
+    destination = file
+    if legacy {
+        destination = ui.save_file("Save imported world as", "world.json")
+        if destination == "" { return }
+        if same_path(destination, file) {
+            status(app, "Choose a different file to keep your original Quickshell world intact.")
+            return
+        }
+        error = world.save(incoming, destination)
+        if error != "" {
+            status(app, "Imported world not saved: ${error}")
+            return
+        }
+    }
+    world.replace(app.world, incoming)
+    app.file = destination
+    remember_file_stamp(app)
+    app.legacy_file = ""
+    if legacy { app.legacy_file = file }
+    app.pending = false
+    app.halt_save = false
+    app.dragging = 0
+    app.view.dragging = false
+    app.view.hover_id = ""
+    app.hover_until = 0
+    app.view.time = 0.0
+    app.view.wind_time = 0.0
+    app.view.rustle_id = ""
+    app.view.rustle = 0.0
+    app.rustle_active = false
+    app.last_tick = os.now_monotonic_ms()
+    tool(app, -1, false)
+    display_screen(app)
+    display_profile(app)
+    center(app)
+    refresh_preview(app)
+    status(app, "World loaded")
+    if legacy { status(app, "Original world imported") }
+}
+
+show_tool(app: *App) {
+    label = "Select and drag"
+    if app.cluster { label = "Move island" }
+    if app.brush >= 0 { label = "Place ${catalog.title(app.brush)}" }
+    _ = ui.set_text(app.tool, label)
+}
+
+save(app: *App) {
+    if !app.pending || app.halt_save { return }
+    error = world.save(app.world, app.file)
+    if error == "" {
+        app.pending = false
+        remember_file_stamp(app)
+    } else {
+        status(app, "World not saved: ${error}")
+    }
+}
+
+commit(app: *App) {
+    if reload_external_file(app) { return }
+    app.reset_kind = 0
+    app.pending = true
+    save(app)
+}
+
+run_command(app: *App, payload: string) -> (string, string) {
+    doc, parse_error = json.parse(payload)
+    if parse_error != "" { return "null", parse_error }
+    defer json.json_free(doc)
+    name, name_error = json.get_string(json.json_object_get_raw(doc, "action"))
+    args = json.json_object_get_raw(doc, "args")
+    if name_error != "" || json.json_type(args) != json.JSON_ARRAY {
+        return "null", "Expected a command name and an array of arguments"
+    }
+    value, error = gameplay.dispatch(app.world, name, args)
+    if error != "" || name == "VOXEL_STATE" || name == "VOXEL_ANIMAL" { return value, error }
+    if value == "false" || value == "null" {
+        return value, "The world rejected that action"
+    }
+    commit(app)
+    if name == "VOXEL_NEXT_WORLD" {
+        app.view.hover_id = ""
+        display_screen(app)
+        center(app)
+    } else if name == "VOXEL_CLEAR" {
+        app.brush = -1
+        app.cluster = false
+        app.view.placing = false
+        app.view.hover_id = ""
+        app.hover_until = 0
+        show_tool(app)
+        display_screen(app)
+        center(app)
+    } else if name == "VOXEL_SET_ANIMATION" {
+        display_profile(app)
+        diorama.draw(app.view, app.world)
+        refresh_preview(app)
+    } else {
+        diorama.draw(app.view, app.world)
+    }
+    return value, ""
+}
+
+poll_commands(app: *App) {
+    if app.dragging != 0 || app.dialog_depth != 0 { return }
+    entries, list_error = fs.list_dir(app.command_dir)
+    if list_error != "" { return }
+    defer fs.dir_list_free(entries)
+    oldest = ""
+    for (i = 0; i < fs.dir_list_count(entries); i++) {
+        if fs.dir_list_kind(entries, i) != fs.STAT_KIND_FILE { continue }
+        name = fs.dir_list_get(entries, i)
+        if string.starts_with(name, "command-") == 0 || string.ends_with(name, ".request.json") == 0 { continue }
+        if oldest == "" || string.compare(name, oldest) < 0 { oldest = name }
+    }
+    if oldest == "" { return }
+    request = path.join(app.command_dir, oldest)
+    claimed = "${request}.processing"
+    if fs.rename(request, claimed) != "" { return }
+
+    payload, error = fs.read(claimed)
+    value = "null"
+    if error == "" { value, error = run_command(app, payload) }
+    result = json.obj()
+    defer json.json_free(result)
+    data, value_error = json.parse(value)
+    if value_error != "" {
+        data = json.null_value()
+        error = value_error
+    }
+    _ = json.set(result, "value", data)
+    _ = json.set(result, "error", json.str(error))
+    saved = !app.pending && !app.halt_save && fs.exists(app.file) != 0
+    _ = json.set(result, "saved", json.boolean(if saved { 1 } else { 0 }))
+    encoded, encode_error = json.encode(result)
+    if encode_error == "" && fs.write_atomic("${request}.reply", string.bytes(encoded)) == "" {
+        _, _, _ = fs.unlink(claimed)
+    }
+}
+
+tool(app: *App, brush: int, cluster: bool) {
+    app.brush = brush
+    app.view.placing = brush >= 0
+    if brush >= 0 { app.view.hover_id = "" }
+    app.cluster = cluster
+    app.reset_kind = 0
+    world.select(app.world, app.world.anchor, cluster)
+    show_tool(app)
+    diorama.draw(app.view, app.world)
+}
+
+right_click(app: *App, x: float, y: float) {
+    // Match the original desktop layer's background right-click: return to
+    // selection mode and clear the current piece or island selection.
+    if diorama.pick(app.view, app.world, x, y).piece != null { return }
+    tool(app, -1, false)
+    world.select(app.world, null, false)
+    app.dragging = 0
+    app.view.hover_id = ""
+    app.hover_until = 0
+    status(app, "Selection cleared.")
+    diorama.draw(app.view, app.world)
+}
+
+placed(app: *App, part: *Piece) {
+    world.select(app.world, part, false)
+    status(app, "Placed ${catalog.title(part.kind)}")
+    commit(app)
+    diorama.draw(app.view, app.world)
+    // Start feedback after save and scene redraw work so slower hosts still
+    // display the complete QML placement pulse.
+    app.preview_started = os.now_monotonic_ms()
+    app.preview_feedback = 2
+}
+
+put(app: *App, hit: Hit, x: float, y: float) {
+    target = world.pose(diorama.grid(app.view, x, y, 0), 0.0)
+    size = 1.0
+    if hit.piece != null {
+        source = hit.piece
+        target = world.surface_pose(source)
+        if catalog.is_block(app.brush) && catalog.is_block(source.kind) {
+            size = source.size
+            if hit.side == 1 {
+                target = world.pose(world.cell(source.pos.x + size, source.pos.y, source.pos.z), source.bottom)
+            }
+            if hit.side == 2 {
+                target = world.pose(world.cell(source.pos.x, source.pos.y, source.pos.z + size), source.bottom)
+            }
+        }
+    }
+    part = world.place(app.world, app.brush, target, size)
+    if part == null { status(app, "Could not place the piece at that position."); return }
+    placed(app, part)
+}
+
+stage(app: *App) {
+    if app.catalog_group == SETTINGS { return }
+    kind = app.catalog_kind
+    // The original panel places items into a clear staging area near the
+    // lower centre of the current display. Search that part of this viewport.
+    v = app.view
+    candidate_width = 2.2
+    candidate_height = 4.4 * 2.2 / 3.6
+    candidate_anchor = 0.75
+    if catalog.is_block(kind) {
+        candidate_width = 2.4
+        candidate_height = 2.4
+        candidate_anchor = 1.7 / 2.4
+    } else if catalog.is_tree(kind) {
+        candidate_width = 4.8 * 2.2 / 3.6
+        candidate_height = 7.2 * 2.2 / 3.6
+        candidate_anchor = 5.0 / 6.0
+    } else if catalog.is_animal(kind) {
+        candidate_width = 32.0 * 2.2 / 28.8
+        candidate_height = candidate_width
+        candidate_anchor = 0.78
+    } else if kind == catalog.CLOCK {
+        candidate_width = 270.0 / 28.8
+        candidate_height = 120.0 / 28.8
+        candidate_anchor = 0.5
+    }
+    target_left = v.width * 0.5 - 34.0
+    target_top = v.height * 0.72
+    x = target_left + candidate_width * v.zoom * 0.5
+    y = target_top + candidate_height * candidate_anchor * v.zoom
+    near_existing = false
+    for (i = 0; i < world.count(app.world); i++) {
+        existing = world.at(app.world, i)
+        if !world.shown(app.world, existing) || !existing.hit_valid { continue }
+        existing_left = v.width * 0.5 + v.pan_x + existing.hit_left * v.zoom
+        existing_top = v.height * 0.53 + v.pan_y + existing.hit_top * v.zoom
+        dx = existing_left - target_left
+        dy = existing_top - target_top
+        if dx * dx + dy * dy < 76.0 * 76.0 {
+            near_existing = true
+            break
+        }
+    }
+    if !near_existing {
+        target = world.pose(diorama.grid(v, x, y, 0), 0.0)
+        part = world.place(app.world, kind, target, 1.0)
+        if part != null { placed(app, part); return }
+    }
+
+    for (ring = 1; ring <= 20; ring++) {
+        for (column = -ring; column <= ring; column++) {
+            // Service.qml scans each horizontal ring from left to right and
+            // checks four rows around the lower-center staging origin.
+            for (row = -1; row <= 2; row++) {
+                candidate_left = target_left + column * 72.0
+                candidate_top = target_top + row * 56.0
+                if candidate_left < 80.0 || candidate_left > v.width - 140.0 ||
+                    candidate_top < 100.0 || candidate_top > v.height - 120.0 { continue }
+                near_existing = false
+                for (i = 0; i < world.count(app.world); i++) {
+                    existing = world.at(app.world, i)
+                    if !world.shown(app.world, existing) || !existing.hit_valid { continue }
+                    existing_left = v.width * 0.5 + v.pan_x + existing.hit_left * v.zoom
+                    existing_top = v.height * 0.53 + v.pan_y + existing.hit_top * v.zoom
+                    dx = existing_left - candidate_left
+                    dy = existing_top - candidate_top
+                    if dx * dx + dy * dy < 76.0 * 76.0 {
+                        near_existing = true
+                        break
+                    }
+                }
+                if near_existing { continue }
+                x = candidate_left + candidate_width * v.zoom * 0.5
+                y = candidate_top + candidate_height * candidate_anchor * v.zoom
+                target = world.pose(diorama.grid(v, x, y, 0), 0.0)
+                part = world.place(app.world, kind, target, 1.0)
+                if part != null { placed(app, part); return }
+            }
+        }
+    }
+    // Service.qml uses the staging origin if its 20-ring search is full.
+    // Preserve that placement behavior in a crowded window world as well.
+    x = target_left + candidate_width * v.zoom * 0.5
+    y = target_top + candidate_height * candidate_anchor * v.zoom
+    target = world.pose(diorama.grid(v, x, y, 0), 0.0)
+    part = world.place(app.world, kind, target, 1.0)
+    if part != null { placed(app, part); return }
+    status(app, "Could not place the piece in the staging area.")
+}
+
+press(app: *App, x: float, y: float) {
+    app.reset_kind = 0
+    app.dragging = 0
+    app.snapped = false
+    app.drag_started = false
+    if app.brush >= 0 { put(app, diorama.pick_surface(app.view, app.world, x, y), x, y); return }
+    app.last_x = x
+    app.last_y = y
+    anchor = app.world.anchor
+    action = handles.hit(&app.view.controls, x, y)
+    if action < 0 {
+        action = handles.hit(&app.view.hover_controls, x, y)
+        if action >= 0 {
+            anchor = world.find_piece(app.world, app.view.hover_id)
+            if anchor != null { world.select(app.world, anchor, false) }
+        }
+    }
+    if action < 0 {
+        action = handles.hit(&app.view.island_controls, x, y)
+        if action >= 0 {
+            anchor = world.find_piece(app.world, app.view.island_id)
+            if anchor != null { world.select(app.world, anchor, true) }
+        }
+    }
+    if anchor != null && action >= 0 {
+        diorama.set_control_pressed(app.view, app.world, action, x, y, true)
+        if action == toolbar.RAISE { move(app, 1, 0) }
+        if action == toolbar.LOWER { move(app, -1, 0) }
+        if action == toolbar.TURN_LEFT { move(app, 0, -1) }
+        if action == toolbar.TURN_RIGHT { move(app, 0, 1) }
+        if action == toolbar.REMOVE { remove(app) }
+        if action == toolbar.RESIZE {
+            app.dragging = 3
+            app.drag_size = anchor.size
+            diorama.draw(app.view, app.world)
+        }
+        return
+    }
+    hit = diorama.pick(app.view, app.world, x, y)
+    mods = ui.modifiers()
+    group = app.cluster || (mods & 6) != 0
+    if hit.piece == null && app.view.selected_group &&
+        diorama.on_frame_band(app.view.selection_frame, app.view.selection_inner, x, y) {
+        group = true
+        hit.piece = anchor
+    }
+    if hit.piece == null && diorama.on_border(app.view.island_bounds, x, y) {
+        island = world.find_piece(app.world, app.view.island_id)
+        if island != null { group = true; hit.piece = island }
+    }
+    if hit.piece == null {
+        world.select(app.world, null, false)
+        app.view.hover_id = ""
+        status(app, "Drag empty sky to pan.")
+        app.dragging = 1
+    } else {
+        world.select(app.world, hit.piece, group)
+        part = hit.piece
+        app.drag_origin = world.pose(part.pos, part.bottom)
+        app.drag_size = part.size
+        app.dragging = 2
+        title = catalog.title(part.kind)
+        if part.locked { title = "${title} (locked)" }
+        status(app, title)
+    }
+    diorama.draw(app.view, app.world)
+}
+
+expire_hover(app: *App) {
+    if app.view.hover_id != "" && app.hover_until == 0 {
+        app.hover_until = os.now_monotonic_ms() + 500
+    }
+}
+
+track_hover(app: *App, x: float, y: float) {
+    if app.brush >= 0 || app.dialog_depth != 0 { return }
+    v = app.view
+    // Keep the target while the pointer crosses to its controls or border.
+    if handles.hit(&v.hover_controls, x, y) >= 0 || handles.hit(&v.island_controls, x, y) >= 0 {
+        app.hover_until = 0
+        return
+    }
+    hovered = diorama.pick(v, app.world, x, y).piece
+    if hovered != null {
+        app.hover_until = 0
+        diorama.set_hover(v, app.world, hovered)
+    } else if diorama.over_hover(v, x, y) {
+        app.hover_until = 0
+    } else {
+        expire_hover(app)
+    }
+}
+
+poll_hover(app: *App) {
+    if app.view.hover_id == "" || app.dragging != 0 { return }
+    when target.os == "windows" {
+        if !app.headless && app.pointer_inside {
+            x = 0.0
+            y = 0.0
+            if voxel_canvas_pointer(ui.canvas_widget(app.view.canvas), &x, &y) == 0 {
+                app.pointer_inside = false
+                expire_hover(app)
+            }
+        }
+    }
+    if app.hover_until > 0 && os.now_monotonic_ms() >= app.hover_until {
+        app.hover_until = 0
+        diorama.set_hover(app.view, app.world, null)
+    }
+}
+
+motion(app: *App, x: float, y: float) {
+    app.pointer_x = x
+    app.pointer_y = y
+    app.pointer_inside = true
+    if app.dragging == 0 { diorama.update_control_hover(app.view, app.world, x, y) }
+    if app.dragging == 0 { track_hover(app, x, y); return }
+    dx = x - app.last_x
+    dy = y - app.last_y
+    if app.dragging == 1 {
+        if dx == 0.0 && dy == 0.0 { return }
+        app.view.pan_x += dx
+        app.view.pan_y += dy
+        app.last_x = x
+        app.last_y = y
+        app.view.dragging = true
+    } else if app.dragging == 3 {
+        if !world.resize_to(app.world, app.drag_size * (1.0 + (dx + dy) / 180.0)) { return }
+        app.pending = true
+        app.view.dragging = true
+    } else {
+        if !app.drag_started {
+            if dx * dx + dy * dy < 9.0 { return }
+            app.drag_started = true
+            world.adopt_selected_animals(app.world)
+            if app.world.anchor != null {
+                app.drag_origin = world.pose(app.world.anchor.pos, app.world.anchor.bottom)
+                app.drag_size = app.world.anchor.size
+            }
+            world.begin_drag(app.world)
+        }
+        u = diorama.units(app.view)
+        origin = app.drag_origin
+        p = origin.cell
+        raw = world.pose(world.cell(p.x + (dy + dx * 0.5) / u, p.y, p.z + (dy - dx * 0.5) / u), origin.bottom)
+        source_eight = math.max_float(1.0,
+            math.round(8.0 * app.world.source_ui_scale))
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        threshold = 36.0 / source_grid
+        if app.snapped { threshold = 54.0 / source_grid }
+        target, size, snapped = world.snap(app.world, raw, app.drag_size, threshold)
+        if !world.drag_relocate(app.world, target, size) { return }
+        app.snapped = snapped
+        app.pending = true
+        app.view.dragging = true
+    }
+    diorama.draw(app.view, app.world)
+}
+
+release(app: *App, x: float, y: float) {
+    resizing = app.dragging == 3
+    snap_feedback = false
+    motion(app, x, y)
+    diorama.set_control_pressed(app.view, app.world, -1, x, y, false)
+    moved = app.view.dragging && (app.dragging == 2 || resizing)
+    if moved { _ = diorama.clamp_selection(app.view, app.world) }
+    part = app.world.anchor
+    if resizing && moved && part != null && !part.locked {
+        source_eight = math.max_float(1.0,
+            math.round(8.0 * app.world.source_ui_scale))
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        threshold = 56.0 / source_grid
+        target, size, snapped = world.snap(app.world,
+            world.pose(part.pos, part.bottom), part.size, threshold)
+        if snapped && world.relocate(app.world, target, size) {
+            snap_feedback = true
+            app.pending = true
+            app.view.dragging = true
+            diorama.draw(app.view, app.world)
+            _ = diorama.clamp_selection(app.view, app.world)
+        }
+    }
+    if moved && app.dragging == 2 && part != null {
+        snap_feedback = true
+    }
+    rustled = app.dragging == 2 && !app.drag_started && part != null && catalog.is_tree(part.kind)
+    if rustled {
+        status(app, "${catalog.title(part.kind)} rustles")
+    }
+    if app.dragging == 2 { world.end_drag(app.world) }
+    app.dragging = 0
+    if reload_external_file(app) { return }
+    save(app)
+    // Start the short QML-matched snap pulse after persistence completes. On
+    // slower hosts (notably Wine) synchronous file I/O must not consume the
+    // entire 180 ms animation before the UI driver can observe its first frame.
+    if snap_feedback { bounce_selection(app) }
+    if app.view.dragging || rustled {
+        app.view.dragging = false
+        if rustled {
+            app.view.rustle_id = part.id
+            app.view.rustle = 0.34
+            app.rustle_active = true
+        }
+        diorama.draw(app.view, app.world)
+    }
+}
+
+move(app: *App, elevation: int, rotation: int) {
+    if world.transform(app.world, 0, elevation, 0, rotation) {
+        // QML clamps each member after turning a connected island. Refresh
+        // projected bounds before using the same screen-edge clamp here.
+        if rotation != 0 && world.selected_count(app.world) > 1 {
+            diorama.draw(app.view, app.world)
+            _ = diorama.clamp_selection(app.view, app.world)
+        }
+        if rotation != 0 { bounce_selection(app) }
+        status(app, "Selection updated")
+        commit(app)
+        diorama.draw(app.view, app.world)
+    } else {
+        status(app, "Select an unlocked piece or island with room to move.")
+    }
+}
+
+bounce_selection(app: *App) {
+    for (i = 0; i < world.count(app.world); i++) {
+        part = world.at(app.world, i)
+        if part.selected { diorama.snap_bounce(app.view, app.world, part.id) }
+    }
+}
+
+remove(app: *App) {
+    if world.remove_selection(app.world) {
+        status(app, "Selection removed")
+        commit(app)
+        diorama.draw(app.view, app.world)
+    } else {
+        status(app, "Select an unlocked piece or island to remove.")
+    }
+}
+
+resize_piece(app: *App, delta: float) {
+    if world.resize(app.world, delta) {
+        status(app, "Piece resized")
+        commit(app)
+        diorama.draw(app.view, app.world)
+    } else {
+        status(app, "Select an unlocked piece with room to resize.")
+    }
+}
+
+toggle_lock(app: *App) {
+    if !world.toggle_lock(app.world) { status(app, "Select a piece to lock or unlock."); return }
+    if app.world.anchor.locked {
+        status(app, "Piece locked")
+    } else {
+        status(app, "Piece unlocked")
+    }
+    commit(app)
+    diorama.draw(app.view, app.world)
+}
+
+display_profile(app: *App) {
+    label = "Low · wildlife, lanterns, fountains, and fire"
+    if app.world.profile == 0 { label = "Off · freeze ambient animation; clock still updates" }
+    if app.world.profile == 2 { label = "High · adds tree sway and seasonal particles" }
+    if app.profile != 0 { _ = ui.set_text(app.profile, label) }
+    for (i = 0; i < app.profile_buttons.len; i++) {
+        if app.profile_buttons[i] == 0 { continue }
+        chosen = i == app.world.profile
+        if chosen {
+            dark = ui.is_dark_mode() == 1
+            if dark { _ = ui.style_bg_color(app.profile_buttons[i], 0.20, 0.33, 0.39, 1.0) }
+            else { _ = ui.style_bg_color(app.profile_buttons[i], 0.85, 0.92, 0.95, 1.0) }
+        } else {
+            dark = ui.is_dark_mode() == 1
+            if dark { _ = ui.style_bg_color(app.profile_buttons[i], 0.17, 0.18, 0.20, 1.0) }
+            else { _ = ui.style_bg_color(app.profile_buttons[i], 0.96, 0.96, 0.96, 1.0) }
+        }
+    }
+}
+
+display_render_quality(app: *App) {
+    scale = app.view.render_scale
+    label = "2× · balanced"
+    if scale == 1 { label = "1× · fastest" }
+    if scale == 3 { label = "3× · smoothest" }
+    if app.quality_label != 0 { _ = ui.set_text(app.quality_label, label) }
+    dark = ui.is_dark_mode() == 1
+    for (i = 0; i < app.quality_buttons.len; i++) {
+        if app.quality_buttons[i] == 0 { continue }
+        chosen = i + 1 == scale
+        if chosen {
+            if dark { _ = ui.style_bg_color(app.quality_buttons[i], 0.20, 0.33, 0.39, 1.0) }
+            else { _ = ui.style_bg_color(app.quality_buttons[i], 0.85, 0.92, 0.95, 1.0) }
+        } else {
+            if dark { _ = ui.style_bg_color(app.quality_buttons[i], 0.17, 0.18, 0.20, 1.0) }
+            else { _ = ui.style_bg_color(app.quality_buttons[i], 0.96, 0.96, 0.96, 1.0) }
+        }
+    }
+}
+
+render_quality(app: *App, scale: int) {
+    changed = diorama.set_render_scale(app.view, scale)
+    _ = diorama.set_render_scale(app.preview, scale)
+    if !changed { display_render_quality(app); return }
+    saved = save_render_quality(scale)
+    display_render_quality(app)
+    if !saved { status(app, "Render quality changed for this session, but its preference could not be saved.") }
+    diorama.draw(app.view, app.world)
+    refresh_preview(app)
+}
+
+profile(app: *App, level: int) {
+    world.set_profile(app.world, level)
+    display_profile(app)
+    commit(app)
+    diorama.draw(app.view, app.world)
+    refresh_preview(app)
+}
+
+zoom(app: *App, scale: float) {
+    app.view.zoom = math.clamp_float(app.view.zoom * scale, diorama.MIN_ZOOM, diorama.MAX_ZOOM)
+    diorama.draw(app.view, app.world)
+}
+
+center(app: *App) {
+    diorama.fit(app.view, app.world)
+    diorama.draw(app.view, app.world)
+}
+
+display_screen(app: *App) {
+    name = app.world.screen
+    if name == "" { name = "Default" }
+    _ = ui.set_text(app.screen_label, "World: ${name}")
+}
+
+cycle_screen(app: *App) {
+    if !world.next_screen(app.world) { return }
+    app.dragging = 0
+    app.view.dragging = false
+    app.view.hover_id = ""
+    display_screen(app)
+    commit(app)
+    center(app)
+}
+
+reset(app: *App, kind: int) {
+    if app.reset_kind != kind {
+        app.reset_kind = kind
+        if kind == 1 { status(app, "Press Empty world again to replace this world.") }
+        if kind == 2 { status(app, "Press Starter island again to replace this world.") }
+        return
+    }
+    world.clear_pieces(app.world)
+    if kind == 2 { world.seed(app.world) }
+    app.halt_save = false
+    app.brush = -1
+    app.view.placing = false
+    app.cluster = false
+    app.dragging = 0
+    app.view.dragging = false
+    app.view.hover_id = ""
+    app.view.time = 0.0
+    app.view.wind_time = 0.0
+    app.view.rustle_id = ""
+    app.view.rustle = 0.0
+    app.rustle_active = false
+    show_tool(app)
+    display_screen(app)
+    status(app, "New world")
+    commit(app)
+    center(app)
+}
+
+restore(app: *App) -> string {
+    result = world.load(app.world, app.file)
+    if result == "" { return "World loaded" }
+    if result == "missing" {
+        legacy = os.os_getenv("VOXEL_IMPORT")
+        if legacy == null || legacy == "" {
+            legacy = world.legacy_default_file()
+            if legacy != "" && fs.exists(legacy) == 0 { legacy = "" }
+        }
+        if legacy != null && legacy != "" {
+            if legacy == app.file { app.halt_save = true; return "Choose separate paths for VOXEL_IMPORT and VOXEL_WORLD." }
+            import_error = world.load_legacy(app.world, legacy, import_spacing())
+            if import_error == "" {
+                app.legacy_file = legacy
+                app.pending = true
+                return "Original world imported"
+            }
+            app.halt_save = true
+            return "Import failed: ${import_error}"
+        }
+        return "Choose a catalog item to build, or use Starter island to load an example."
+    }
+    app.halt_save = true
+    return "World could not be loaded: ${result}. Reset to replace this file."
+}
+
+hovered_before_wander(app: *App, dt: float) -> *Piece {
+    if app.world.profile == 0 { return null }
+    x = app.pointer_x
+    y = app.pointer_y
+    pointer = voxel_canvas_pointer(ui.canvas_widget(app.view.canvas), &x, &y)
+    if pointer == 0 || (pointer < 0 && !app.pointer_inside) { return null }
+    if x < 0.0 || y < 0.0 || x >= app.view.width || y >= app.view.height { return null }
+    for (i = 0; i < world.count(app.world); i++) {
+        p = world.at(app.world, i)
+        if world.shown(app.world, p) && catalog.is_animal(p.kind) &&
+        !p.selected && !p.locked && !p.walking && p.wait <= dt {
+            return diorama.pick(app.view, app.world, x, y).piece
+        }
+    }
+    return null
+}
+
+tick(app: *App) {
+    now = os.now_monotonic_ms()
+    if now < app.next_tick { return }
+    if reload_external_file(app) { return }
+    dt = math.clamp_float((now - app.last_tick) / 1000.0, 0.0, 0.12)
+    app.last_tick = now
+    second = os.now_unix_ms() / 1000
+    elapsed_second = second != app.last_second
+    app.last_second = second
+    profile = app.world.profile
+    transient_wildlife = false
+    if profile == 0 {
+        for (i = 0; i < world.count(app.world); i++) {
+            p = world.at(app.world, i)
+            if catalog.is_animal(p.kind) && (p.walking || p.peck > 0.0) {
+                transient_wildlife = true
+                break
+            }
+        }
+    }
+    snap_animating = diorama.snap_active(app.world, now)
+    hover_animating = diorama.hover_animating(app.view)
+    controls_animating = diorama.controls_animating(app.view)
+    preview_animating = app.preview_started > 0
+    if profile == 0 && !app.rustle_active && !transient_wildlife && !elapsed_second &&
+        !snap_animating && !hover_animating && !controls_animating && !preview_animating { return }
+    if profile > 0 { app.view.time += dt }
+    changed = wildlife.step(app.world, dt, hovered_before_wander(app, dt)) ||
+        snap_animating || hover_animating || controls_animating
+    if world.advance_animations(app.world, dt, profile) { changed = true }
+    app.rustle_active = false
+    if app.view.rustle > 0.0 {
+        app.view.rustle = math.clamp_float(app.view.rustle - dt, 0.0, 0.34)
+        if app.view.rustle > 0.0 { app.rustle_active = true }
+        else { app.view.rustle_id = "" }
+        changed = true
+    }
+    for (i = 0; i < world.count(app.world); i++) {
+        p = world.at(app.world, i)
+        if !world.shown(app.world, p) { continue }
+        if p.kind == catalog.CLOCK && elapsed_second { changed = true }
+    }
+    if changed {
+        diorama.draw(app.view, app.world)
+    }
+    if preview_animating || now >= app.preview_tick {
+        kind = app.catalog_kind
+        if preview_animating || catalog.animation_interval(kind, profile) > 0.0 ||
+        (kind == catalog.CLOCK && elapsed_second) { refresh_preview(app) }
+    }
+    app.next_tick = os.now_monotonic_ms() + 12
+}
+
+schedule_tick(app: *App) {
+    // A callback already due when a long draw finishes skips that draw
+    // cycle. This gives the backend time to dispatch layout and input.
+    app.animation_timer = ui.timer(50) callback { tick(app) }
+}
+
+refresh_preview(app: *App) {
+    if app.preview.canvas == 0 || app.catalog_group == SETTINGS { return }
+    app.preview.time = app.view.time
+    app.preview.wind_time = app.view.wind_time
+    now = os.now_monotonic_ms()
+    pulse = 1.0
+    duration = if app.preview_feedback == 2 { 160.0 } else { 200.0 }
+    if app.preview_started > 0 {
+        pulse = math.clamp_float((now - app.preview_started) / duration, 0.0, 1.0)
+    }
+    diorama.preview(app.preview, app.catalog_kind, app.world.profile, -1.0, -1,
+        pulse, app.preview_feedback)
+    if app.preview_started > 0 && pulse >= 1.0 {
+        app.preview_started = 0
+        app.preview_feedback = 0
+    }
+    app.preview_tick = now + 100
+}
+
+pick_catalog(app: *App, kind: int) {
+    previous = app.catalog_kind
+    app.catalog_kind = kind
+    app.preview_started = os.now_monotonic_ms()
+    app.preview_feedback = 1
+    _ = ui.set_text(app.preview_label, catalog.title(kind))
+    if previous != kind { refresh_swatch(app, previous) }
+    refresh_swatch(app, kind)
+    tool(app, kind, false)
+    refresh_preview(app)
+    status(app, "Click a face or open sky to place. Right-click to select again.")
+}
+
+browse_item(app: *App, direction: int) {
+    if app.catalog_group == SETTINGS { return }
+    kind = app.catalog_kind
+    for (i = 0; i < catalog.count(); i++) {
+        kind = (kind + direction + catalog.count()) % catalog.count()
+        if catalog.category(kind) == app.catalog_group {
+            pick_catalog(app, kind)
+            return
+        }
+    }
+}
+
+browse_category(app: *App, direction: int) {
+    next = (app.catalog_group + direction + app.catalog_pages.len) % app.catalog_pages.len
+    show_category(app, next, true)
+    focus_catalog(app)
+}
+
+focus_catalog(app: *App) {
+    if app.catalog_group == SETTINGS { ui.focus(app.settings_focus) }
+    else { ui.focus(ui.canvas_widget(app.preview.canvas)) }
+}
+
+catalog_key(app: *App, key: string, modifiers: int) {
+    if modifiers != 0 { return }
+    if key == "Up" { ui.key_claim(); browse_category(app, -1); return }
+    if key == "Down" { ui.key_claim(); browse_category(app, 1); return }
+    if app.catalog_group == SETTINGS { return }
+    if key == "Left" { ui.key_claim(); browse_item(app, -1) }
+    if key == "Right" { ui.key_claim(); browse_item(app, 1) }
+    if key == "Return" { ui.key_claim(); stage(app) }
+}
+
+refresh_swatch(app: *App, kind: int) {
+    item = app.swatches[kind]
+    if item.canvas != 0 {
+        active = app.catalog_group != SETTINGS && kind == app.catalog_kind
+        diorama.swatch(item.canvas, kind, active, item.focused, item.width, item.height)
+    }
+}
+
+add_swatch(_ctx: ptr, app: *App, kind: int) {
+    label = catalog.title(kind)
+    button = ui.btn(_ctx, label) callback {
+        if app.catalog_group != catalog.category(kind) { return }
+        if app.catalog_kind == kind { stage(app) }
+        else { pick_catalog(app, kind) }
+        focus_catalog(app)
+    }
+    _ = ui.style_width(button, 47)
+    _ = ui.style_height(button, 38)
+    _ = ui.edge_insets(button, 2.0, 3.0, 2.0, 3.0)
+    canvas = toolbar.button_face(button, label, 37, 30)
+    app.swatches[kind] = Swatch { canvas: canvas, width: 37, height: 30 }
+    ui.canvas_on_resize(canvas) callback | w: float, h: float | {
+        app.swatches[kind].width = w as int
+        app.swatches[kind].height = h as int
+        refresh_swatch(app, kind)
+    }
+    _ = ui.on_focus_change(button) callback | inside: int | {
+        app.swatches[kind].focused = inside == 1
+        refresh_swatch(app, kind)
+    }
+    refresh_swatch(app, kind)
+}
+
+catalog_page(_ctx: ptr, app: *App, group: int) -> Widget {
+    if group == SETTINGS {
+        return ui.vstack(_ctx, 6) {
+            _ = ui.text("Animation preset")
+            app.profile = ui.text("")
+            _ = ui.style_font_size(app.profile, 12.0)
+            _ = ui.style_text_color(app.profile, 0.42, 0.48, 0.52)
+            ui.hstack(4) {
+                labels = ["Off", "Low", "High"]
+                for (i = 0; i < labels.len; i++) {
+                    level = i
+                    button = ui.btn(labels[i]) callback { profile(app, level) }
+                    app.profile_buttons[i] = button
+                    _ = ui.style_width(button, 88)
+                    _ = ui.style_height(button, 42)
+                    if i == 1 { app.settings_focus = button }
+                    ui.on_key(button) callback | key: string, modifiers: int | {
+                        catalog_key(app, key, modifiers)
+                    }
+                }
+            }
+            display_profile(app)
+            _ = ui.text("Rendering quality (CPU)")
+            app.quality_label = ui.text("2× · balanced")
+            _ = ui.style_font_size(app.quality_label, 12.0)
+            _ = ui.style_text_color(app.quality_label, 0.42, 0.48, 0.52)
+            _ = ui.text("Higher scales smooth edges but use more CPU.")
+            ui.hstack(4) {
+                labels = ["1×", "2×", "3×"]
+                for (i = 0; i < labels.len; i++) {
+                    scale = i + 1
+                    button = ui.btn(labels[i]) callback { render_quality(app, scale) }
+                    app.quality_buttons[i] = button
+                    _ = ui.style_width(button, 88)
+                    _ = ui.style_height(button, 42)
+                }
+            }
+            display_render_quality(app)
+        }
+    }
+    kinds = make([]int, catalog.count())
+    count = 0
+    for (kind = 0; kind < catalog.count(); kind++) {
+        if catalog.category(kind) != group { continue }
+        kinds[count] = kind
+        count++
+    }
+    return ui.vstack(_ctx, 4) {
+        for (start = 0; start < count; start += SWATCH_COLUMNS) {
+            row = ui.hstack(4)
+            for (i = start; i < count && i < start + SWATCH_COLUMNS; i++) {
+                add_swatch(row as int, app, kinds[i])
+            }
+        }
+    }
+}
+
+tab_style(button: Widget, chosen: bool) {
+    if chosen {
+        dark = ui.is_dark_mode() == 1
+        if dark { _ = ui.style_bg_color(button, 0.20, 0.33, 0.39, 1.0) }
+        else { _ = ui.style_bg_color(button, 0.85, 0.92, 0.95, 1.0) }
+    } else {
+        dark = ui.is_dark_mode() == 1
+        if dark { _ = ui.style_bg_color(button, 0.17, 0.18, 0.20, 1.0) }
+        else { _ = ui.style_bg_color(button, 0.96, 0.96, 0.96, 1.0) }
+    }
+}
+
+show_category(app: *App, group: int, activate: bool) {
+    if group < 0 || group >= app.catalog_pages.len { return }
+    if activate && group == app.catalog_group { return }
+    previous = app.catalog_group
+    app.catalog_group = group
+    tab_style(app.catalog_tabs[previous], false)
+    tab_style(app.catalog_tabs[group], true)
+    for (i = 0; i < app.catalog_pages.len; i++) {
+        hidden = 1
+        if i == group { hidden = 0 }
+        _ = ui.set_hidden(app.catalog_pages[i], hidden)
+    }
+    settings = group == SETTINGS
+    hidden = if settings { 1 } else { 0 }
+    _ = ui.set_hidden(ui.canvas_widget(app.preview.canvas), hidden)
+    _ = ui.set_hidden(app.preview_navigation, hidden)
+    _ = ui.set_hidden(app.stage_button, hidden)
+    if settings {
+        refresh_swatch(app, app.catalog_kind)
+        tool(app, -1, false)
+        return
+    }
+    for (kind = 0; kind < catalog.count(); kind++) {
+        if catalog.category(kind) != group { continue }
+        if activate { pick_catalog(app, kind) }
+        else { app.catalog_kind = kind }
+        break
+    }
+}
+
+benchmark(file: string) -> int {
+    if file == "" {
+        println("Usage: voxel --benchmark <world.json>")
+        return 1
+    }
+    w = world.new()
+    defer world.dispose(w)
+    _, err = world.open(w, file, import_spacing())
+    if err != "" {
+        println("Benchmark could not open the world: ${err}")
+        return 1
+    }
+    jobs.start(render_worker_count())
+    defer jobs.stop()
+    println("Renderer threads: ${jobs.threads()}")
+    v = diorama.new()
+    defer diorama.dispose(v)
+    v.benchmark_scale = true
+    v.benchmark_timing = true
+    v.width = 790
+    v.height = 669
+    diorama.fit(v, w)
+    for (close = 0; close < 2; close++) {
+        if close == 1 {
+            v.zoom *= 3.0
+            v.pan_x *= 3.0
+            v.pan_y *= 3.0
+        }
+        diorama.draw(v, w)
+        _ = diorama.resolve(v)
+        samples = make([]long, 30)
+        prepare_samples = make([]long, 30)
+        paint_samples = make([]long, 30)
+        resolve_samples = make([]long, 30)
+        for (i = 0; i < 30; i++) {
+            // Use the same scene clock for every run so changes in content
+            // cannot hide a rendering regression in the timing results.
+            if w.profile > 0 { v.time = i * 0.05 }
+            started = os.now_monotonic_ns()
+            diorama.draw(v, w)
+            drawn = os.now_monotonic_ns()
+            resolve_started = drawn
+            _ = diorama.resolve(v)
+            finished = os.now_monotonic_ns()
+            record_sample(samples, i, finished - started)
+            record_sample(prepare_samples, i, v.prepare_ns)
+            record_sample(paint_samples, i, v.paint_ns)
+            record_sample(resolve_samples, i, finished - resolve_started)
+        }
+        triangles, hash = diorama.fingerprint(v)
+        label = "fit"
+        if close == 1 { label = "3x" }
+        median = samples[14] / 1000
+        p95 = samples[28] / 1000
+        prepare_median = prepare_samples[14] / 1000
+        prepare_p95 = prepare_samples[28] / 1000
+        paint_median = paint_samples[14] / 1000
+        paint_p95 = paint_samples[28] / 1000
+        resolve_median = resolve_samples[14] / 1000
+        resolve_p95 = resolve_samples[28] / 1000
+        println("${label} at ${v.render_scale}x: total ${median}/${p95} us, prepare ${prepare_median}/${prepare_p95} us, raster ${paint_median}/${paint_p95} us, resolve ${resolve_median}/${resolve_p95} us, ${triangles} triangles, frame ${hash}")
+    }
+    return 0
+}
+
+record_sample(samples: long[], count: int, sample: long) {
+    index = count
+    while index > 0 && samples[index - 1] > sample {
+        samples[index] = samples[index - 1]
+        index--
+    }
+    samples[index] = sample
+}
+
+main() {
+    if os.args_get(1) == "--benchmark" { os.exit(benchmark(os.args_get(2))) }
+    // QML's Math.random() gets a per-process seed. Aether's default seed is
+    // time(NULL), which makes two Voxel windows started in the same second
+    // share their wildlife sequence. Mix millisecond time with the process ID
+    // so independent game windows wander independently. The Rexx runner sets
+    // its own fixed seed for repeatable scripts.
+    math.random_seed((os.now_unix_ms() as int) ^ os.getpid())
+    app = heap.new(App)
+    defer heap.free(app)
+    app.world = world.new()
+    defer world.dispose(app.world)
+    app.view = diorama.new()
+    defer diorama.dispose(app.view)
+    app.preview = diorama.new()
+    defer diorama.dispose(app.preview)
+    restore_render_quality(app)
+    app.file = world.default_file()
+    app.headless = os.os_getenv("AETHER_UI_HEADLESS") == "1"
+    command_dir = os.os_getenv("VOXEL_COMMAND_DIR")
+    if command_dir != null { app.command_dir = command_dir }
+    app.brush = -1
+    app.last_tick = os.now_monotonic_ms()
+    initial = restore(app)
+    remember_file_stamp(app)
+    jobs.start(render_worker_count())
+    defer jobs.stop()
+    ui.window("Voxel", 1140, 760) {
+        dark = ui.is_dark_mode()
+        toolbar.set_appearance(dark)
+        _ = diorama.set_foreground(app.view, dark)
+        _ = diorama.set_foreground(app.preview, dark)
+        ui.on_appearance_change(|is_dark: int| {
+            toolbar.set_appearance(is_dark)
+            _ = diorama.set_foreground(app.view, is_dark)
+            _ = diorama.set_foreground(app.preview, is_dark)
+            display_profile(app)
+            display_render_quality(app)
+            diorama.draw(app.view, app.world)
+            refresh_preview(app)
+        })
+        root = ui.vstack(7) {
+            ui.hstack(6) {
+                toolbar.icon_button(toolbar.SELECT, "Select") callback { tool(app, -1, false) }
+                toolbar.icon_button(toolbar.ISLAND, "Island") callback { tool(app, -1, true) }
+                toolbar.icon_button(toolbar.RAISE, "Raise") callback { move(app, 1, 0) }
+                toolbar.icon_button(toolbar.LOWER, "Lower") callback { move(app, -1, 0) }
+                toolbar.icon_button(toolbar.TURN_LEFT, "Turn left") callback { move(app, 0, -1) }
+                toolbar.icon_button(toolbar.TURN_RIGHT, "Turn right") callback { move(app, 0, 1) }
+                toolbar.icon_button(toolbar.LOCK, "Lock / unlock") callback { toggle_lock(app) }
+                toolbar.icon_button(toolbar.REMOVE, "Remove") callback { remove(app) }
+                ui.spacer()
+                toolbar.icon_button(toolbar.ZOOM_OUT, "Zoom out") callback { zoom(app, 0.85) }
+                toolbar.icon_button(toolbar.ZOOM_IN, "Zoom in") callback { zoom(app, 1.18) }
+                toolbar.icon_button(toolbar.CENTER, "Center") callback { center(app) }
+            }
+            body = ui.splitview("h") {
+                canvas = ui.canvas_create(620, 475)
+                app.view.canvas = canvas
+                widget = ui.canvas_widget(canvas)
+                _ = ui.fill_width(widget)
+                _ = ui.fill_height(widget)
+                _ = ui.a11y_label(widget, "Isometric voxel world")
+                ui.canvas_on_resize(canvas) callback | w: float, h: float | {
+                    if app.view.width == w as int && app.view.height == h as int { return }
+                    // A pane resize while its parent keeps the same width is
+                    // a user's divider adjustment. Parent-window resizes are
+                    // ignored because the divider may be temporarily clamped.
+                    if ui.get_width(app.split_view) == app.split_width {
+                        position = ui.split_position(app.split_view)
+                        if position > 0 { app.split_position = position }
+                    }
+                    app.view.width = w as int
+                    app.view.height = h as int
+                    if !app.fitted {
+                        diorama.fit(app.view, app.world)
+                        app.fitted = true
+                    }
+                    diorama.draw(app.view, app.world)
+                }
+                ui.set_focusable(widget, 1)
+                ui.canvas_on_click(canvas) callback | x: float, y: float | {
+                    ui.focus(widget)
+                    press(app, x, y)
+                }
+                ui.canvas_on_move(canvas) callback | x: float, y: float | { motion(app, x, y) }
+                _ = ui.on_hover(widget) callback | inside: int | {
+                    if inside == 0 {
+                        app.pointer_inside = false
+                        expire_hover(app)
+                    }
+                }
+                ui.canvas_on_release(canvas) callback | x: float, y: float | { release(app, x, y) }
+                ui.canvas_on_right_click(canvas) callback | x: float, y: float | { right_click(app, x, y) }
+                ui.canvas_on_scroll(canvas) callback | dx: float, dy: float | {
+                    if dy < 0.0 { zoom(app, 1.10) }
+                    if dy > 0.0 { zoom(app, 0.91) }
+                }
+                ui.on_key(widget) callback | key: string, modifiers: int | {
+                    if modifiers != 0 { return }
+                    if key == "Escape" { ui.key_claim(); tool(app, -1, false) }
+                    if key == "Delete" { ui.key_claim(); remove(app) }
+                    if key == "Return" { ui.key_claim(); stage(app) }
+                }
+
+                panel = ui.vstack(7) {
+                    app.tool = ui.text("Select and drag")
+                    _ = ui.style_font_bold(app.tool)
+                    names = ["Blocks", "Trees", "Animals", "Props", "Clock", "Settings"]
+                    widths = [49, 44, 55, 46, 46, 60]
+                    ui.vstack(3) {
+                        for (row = 0; row < 2; row++) {
+                            ui.hstack(3) {
+                                for (column = 0; column < 3; column++) {
+                                    i = row * 3 + column
+                                    group = i
+                                    button = ui.btn(names[i]) callback {
+                                        show_category(app, group, true)
+                                        focus_catalog(app)
+                                    }
+                                    app.catalog_tabs[i] = button
+                                    _ = ui.style_width(button, widths[i])
+                                    _ = ui.style_font_size(button, 12.0)
+                                    _ = ui.edge_insets(button, 4.0, 3.0, 4.0, 3.0)
+                                }
+                            }
+                        }
+                    }
+                    app.preview_navigation = ui.hstack(4) {
+                        ui.btn("‹") callback {
+                            browse_item(app, -1)
+                            ui.focus(ui.canvas_widget(app.preview.canvas))
+                        }
+                        app.preview_label = ui.text("Grass")
+                        ui.style_weight(app.preview_label, 1)
+                        ui.btn("›") callback {
+                            browse_item(app, 1)
+                            ui.focus(ui.canvas_widget(app.preview.canvas))
+                        }
+                    }
+                    sample = ui.canvas_create(220, 128)
+                    app.preview.width = 220
+                    app.preview.height = 135
+                    app.preview.canvas = sample
+                    sample_widget = ui.canvas_widget(sample)
+                    _ = ui.fill_width(sample_widget)
+                    _ = ui.style_height(sample_widget, 135)
+                    _ = ui.a11y_label(sample_widget, "Catalog preview. Click or press Return to place.")
+                    ui.set_focusable(sample_widget, 1)
+                    ui.canvas_on_resize(sample) callback | w: float, h: float | {
+                        if app.preview.width != w as int || app.preview.height != h as int {
+                            app.preview.width = w as int
+                            app.preview.height = h as int
+                            refresh_preview(app)
+                        }
+                    }
+                    ui.canvas_on_click(sample) callback | x: float, y: float | {
+                        ui.focus(sample_widget)
+                        stage(app)
+                    }
+                    ui.on_key(sample_widget) callback | key: string, modifiers: int | {
+                        catalog_key(app, key, modifiers)
+                    }
+                    shelf = ui.scrollview() {
+                        ui.vstack(0) {
+                            for (group = 0; group < app.catalog_pages.len; group++) {
+                                app.catalog_pages[group] = catalog_page(app, group)
+                            }
+                        }
+                    }
+                    app.stage_button = ui.btn("Place in staging area") callback { stage(app) }
+                    show_category(app, 0, false)
+                    _ = ui.fill_height(shelf)
+                    ui.style_weight(shelf, 1)
+                    ui.divider()
+                    ui.hstack(4) {
+                        ui.btn("Smaller") callback { resize_piece(app, -0.125) }
+                        ui.btn("Larger") callback { resize_piece(app, 0.125) }
+                    }
+                    ui.hstack(4) {
+                        app.screen_label = ui.text("")
+                        ui.btn("Next world") callback { cycle_screen(app) }
+                    }
+                    ui.hstack(4) {
+                        ui.btn("Open world…") callback { open_world(app) }
+                        ui.btn("Save As…") callback { _ = save_as(app) }
+                    }
+                    ui.hstack(4) {
+                        ui.btn("Empty world") callback { reset(app, 1) }
+                        ui.btn("Starter island") callback { reset(app, 2) }
+                    }
+                }
+                _ = ui.set_min_width(panel, 230)
+            }
+            app.split_view = body
+            ui.split_set_position(body, 790)
+            app.split_position = 790
+            ui.on_layout(body) callback | w: int, h: int | {
+                // GTK's native splitter clamps its position when a window
+                // gets narrower, then keeps that clamped position after the
+                // window grows again. Restore the requested scene-pane width
+                // when the parent gains space so the viewport can expand.
+                if app.split_width > 0 && w > app.split_width &&
+                    ui.split_position(body) < app.split_position {
+                    ui.split_set_position(body, app.split_position)
+                }
+                app.split_width = w
+            }
+            _ = ui.fill_height(body)
+            ui.style_weight(body, 1)
+            app.status = ui.text(initial)
+        }
+        _ = ui.content_inset(root)
+        ui.shortcut("Ctrl+O") callback { open_world(app) }
+        ui.shortcut("Ctrl+Shift+S") callback { _ = save_as(app) }
+        refresh_preview(app)
+        display_profile(app)
+        display_screen(app)
+        diorama.fit(app.view, app.world)
+        if app.pending { save(app) }
+        diorama.draw(app.view, app.world)
+        schedule_tick(app)
+        app.hover_timer = ui.timer(100) callback { poll_hover(app) }
+        if app.command_dir != "" {
+            queue_error = fs.mkdir_p(app.command_dir)
+            if queue_error == "" {
+                app.command_timer = ui.timer(50) callback { poll_commands(app) }
+            } else {
+                status(app, "Command directory unavailable: ${queue_error}")
+            }
+        }
+    }
+    ui.timer_cancel(app.animation_timer)
+    ui.timer_cancel(app.hover_timer)
+    if app.command_timer != 0 { ui.timer_cancel(app.command_timer) }
+    save(app)
+    ui.canvas_clear(app.view.canvas)
+    ui.canvas_clear(app.preview.canvas)
+    app.file = ""
+    app.legacy_file = ""
+    app.command_dir = ""
+}

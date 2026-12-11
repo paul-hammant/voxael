@@ -1,0 +1,3 @@
+[package]
+name = "voxel"
+description = "A standalone isometric voxel diorama sandbox"

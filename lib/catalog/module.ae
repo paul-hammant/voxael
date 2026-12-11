@@ -1,0 +1,122 @@
+// The order matches the original picker. IDs remain stable in world files.
+exports(id, title, category, find, count, is_block, is_tree, is_animal, default_scale,
+    is_prop, animation_interval, LAMP, FOUNTAIN, CAMPFIRE, CLOCK, CLOUD)
+
+const LAMP = 16
+const FOUNTAIN = 17
+const CAMPFIRE = 18
+const CLOCK = 28
+const CLOUD = 29 // Supported by the original save loader, outside the picker.
+
+default_scale(kind: int) -> float {
+    if kind == CLOCK { return 1.0 }
+    if is_block(kind) || is_tree(kind) { return 3.6 }
+    return 2.2
+}
+
+count() -> int { return 29 }
+is_block(kind: int) -> bool { return kind >= 0 && kind <= 9 }
+is_animal(kind: int) -> bool { return kind >= 10 && kind <= 14 }
+is_tree(kind: int) -> bool { return kind >= 23 && kind <= 27 }
+is_prop(kind: int) -> bool { return kind >= 15 && kind <= 22 }
+
+animation_interval(kind: int, profile: int) -> float {
+    if profile == 0 { return 0.0 }
+    if kind == LAMP { return if profile == 2 { 0.18 } else { 0.30 } }
+    if kind == FOUNTAIN || kind == CAMPFIRE {
+        return if profile == 2 { 0.10 } else { 0.18 }
+    }
+    if profile == 2 && is_tree(kind) { return 0.08 }
+    return 0.0
+}
+
+category(kind: int) -> int {
+    if is_block(kind) { return 0 }
+    if is_tree(kind) { return 1 }
+    if is_animal(kind) { return 2 }
+    if kind == CLOCK { return 4 }
+    return 3
+}
+
+id(kind: int) -> string {
+    if kind == 0 { return "voxel-block-grass" }
+    if kind == 1 { return "voxel-block-stone" }
+    if kind == 2 { return "voxel-block-wood" }
+    if kind == 3 { return "voxel-block-brick" }
+    if kind == 4 { return "voxel-block-gold" }
+    if kind == 5 { return "voxel-block-crystal" }
+    if kind == 6 { return "voxel-block-obsidian" }
+    if kind == 7 { return "voxel-block-lava" }
+    if kind == 8 { return "voxel-block-water" }
+    if kind == 9 { return "voxel-block-planks" }
+    if kind == 10 { return "voxel-animal-chicken" }
+    if kind == 11 { return "voxel-animal-fox" }
+    if kind == 12 { return "voxel-animal-cat" }
+    if kind == 13 { return "voxel-animal-sheep" }
+    if kind == 14 { return "voxel-animal-pig" }
+    if kind == 15 { return "voxel-prop-bench" }
+    if kind == 16 { return "voxel-prop-lamp" }
+    if kind == 17 { return "voxel-prop-fountain" }
+    if kind == 18 { return "voxel-prop-campfire" }
+    if kind == 19 { return "voxel-prop-flowers" }
+    if kind == 20 { return "voxel-prop-fence" }
+    if kind == 21 { return "voxel-prop-bridge" }
+    if kind == 22 { return "voxel-prop-stepping-stones" }
+    if kind == 23 { return "voxel-tree-sakura" }
+    if kind == 24 { return "voxel-tree-oak" }
+    if kind == 25 { return "voxel-tree-autumn" }
+    if kind == 26 { return "voxel-tree-pine" }
+    if kind == 27 { return "voxel-tree-birch" }
+    if kind == 28 { return "voxel-clock" }
+    if kind == CLOUD { return "voxel-cloud" }
+    return ""
+}
+
+title(kind: int) -> string {
+    if kind == 0 { return "Grass" }
+    if kind == 1 { return "Stone" }
+    if kind == 2 { return "Wood" }
+    if kind == 3 { return "Brick" }
+    if kind == 4 { return "Gold" }
+    if kind == 5 { return "Crystal" }
+    if kind == 6 { return "Obsidian" }
+    if kind == 7 { return "Lava" }
+    if kind == 8 { return "Water" }
+    if kind == 9 { return "Planks" }
+    if kind == 10 { return "Chicken" }
+    if kind == 11 { return "Fox" }
+    if kind == 12 { return "Cat" }
+    if kind == 13 { return "Sheep" }
+    if kind == 14 { return "Pig" }
+    if kind == 15 { return "Bench" }
+    if kind == 16 { return "Streetlamp" }
+    if kind == 17 { return "Fountain" }
+    if kind == 18 { return "Campfire" }
+    if kind == 19 { return "Flowers" }
+    if kind == 20 { return "Fence" }
+    if kind == 21 { return "Bridge" }
+    if kind == 22 { return "Stepping Stones" }
+    if kind == 23 { return "Sakura" }
+    if kind == 24 { return "Oak" }
+    if kind == 25 { return "Autumn Maple" }
+    if kind == 26 { return "Alpine Pine" }
+    if kind == 27 { return "White Birch" }
+    if kind == 28 { return "Floating Clock" }
+    if kind == CLOUD { return "Cloud" }
+    return ""
+}
+
+find(style: string) -> int {
+    for (kind = 0; kind < count(); kind++) {
+        if style == id(kind) { return kind }
+    }
+    if style == "cloud" || style == "voxel-cloud" { return CLOUD }
+    if style == "tree" { return 24 }
+    if style == "chicken" || style == "fox" || style == "cat" || style == "sheep" || style == "pig" {
+        return find("voxel-animal-${style}")
+    }
+    for (kind = 0; kind < count(); kind++) {
+        if "voxel-${style}" == id(kind) { return kind }
+    }
+    return -1
+}

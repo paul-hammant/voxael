@@ -1,0 +1,1195 @@
+import std.list
+import std.heap
+import std.fs
+import std.path
+import std.json
+import std.math
+import std.os
+import std.string
+import catalog
+
+exports(World, Piece, Cell, Pose, new, dispose, count, at, shown, find_piece, island, next_screen, cell, pose, occupied,
+    selected_count, surface_pose, walkable, set_profile, advance_animations, resize_to, adopt_animal_position, adopt_selected_animals, add, place, clear, select, begin_drag, end_drag, transform, relocate, drag_relocate, snap, resize,
+    toggle_lock, remove_selection, remove_id, clear_pieces, seed, snapshot, save, load, load_legacy, open, replace,
+    default_file, default_file_for, default_state_dir, default_state_dir_for,
+    legacy_default_file, LEVEL)
+
+const LEVEL = 1.0
+const EPSILON = 0.00001
+const NATIVE_SAVE = 0
+const QUICKSHELL_SAVE = 1
+const ANY_SAVE = 2
+
+struct Cell {
+    x: float
+    y: int
+    z: float
+}
+
+struct Pose {
+    cell: Cell
+    bottom: float
+}
+
+struct ScreenName {
+    value: string
+}
+
+struct Piece {
+    pos: Cell
+    bottom: float
+    kind: int
+    facing: int
+    size: float
+    id: string
+    style: string
+    screen: string
+    locked: bool
+    selected: bool
+    // Wildlife never overwrites the saved position just by wandering.
+    from_pose: Pose
+    to_pose: Pose
+    progress: float
+    walk_step: float
+    walk_timer: float
+    animation_time: float
+    animation_timer: float
+    wait: float
+    idle_period: float
+    peck: float
+    peck_frame: float
+    animal_facing: int
+    sitting: bool
+    walking: bool
+    // Transient projected QML Item bounds for hover and drag hit testing.
+    hit_left: float
+    hit_top: float
+    hit_right: float
+    hit_bottom: float
+    hit_valid: bool
+    snap_started: long
+    snap_center_u: float
+    snap_center_v: float
+    drag_origin: Pose
+}
+
+struct World {
+    contents: ptr
+    screen_names: ptr
+    anchor: *Piece
+    cluster_selected: bool
+    dragging: bool
+    profile: int
+    screen: string
+    source_ui_scale: float
+    serial: long
+    revision: long
+}
+
+new() -> *World {
+    w = heap.new(World)
+    w.contents = list.new()
+    w.screen_names = list.new()
+    w.profile = 1
+    w.screen = ""
+    w.source_ui_scale = 1.0
+    w.dragging = false
+    return w
+}
+
+count(w: *World) -> int { return list.size(w.contents) }
+
+selected_count(w: *World) -> int {
+    selected = 0
+    for (i = 0; i < count(w); i++) {
+        if at(w, i).selected { selected++ }
+    }
+    return selected
+}
+
+at(w: *World, index: int) -> *Piece {
+    return list.get_raw(w.contents, index) as *Piece
+}
+
+screen_count(w: *World) -> int { return list.size(w.screen_names) }
+
+screen_name_at(w: *World, index: int) -> string {
+    entry = list.get_raw(w.screen_names, index) as *ScreenName
+    return entry.value
+}
+
+has_screen(w: *World, name: string) -> bool {
+    for (i = 0; i < screen_count(w); i++) {
+        if screen_name_at(w, i) == name { return true }
+    }
+    return false
+}
+
+remember_screen(w: *World, name: string) -> bool {
+    if has_screen(w, name) { return true }
+    entry = heap.new(ScreenName)
+    entry.value = name
+    error = list.add(w.screen_names, entry as ptr)
+    if error == "" { return true }
+    entry.value = ""
+    heap.free(entry)
+    return false
+}
+
+forget_screens(w: *World) {
+    for (i = 0; i < screen_count(w); i++) {
+        entry = list.get_raw(w.screen_names, i) as *ScreenName
+        entry.value = ""
+        heap.free(entry)
+    }
+    list.clear(w.screen_names)
+}
+
+shown(w: *World, part: *Piece) -> bool { return part.screen == w.screen }
+
+advance_animations(w: *World, dt: float, profile: int) -> bool {
+    changed = false
+    if dt <= 0.0 { return false }
+    for (i = 0; i < count(w); i++) {
+        part = at(w, i)
+        interval = catalog.animation_interval(part.kind, profile)
+        if interval <= 0.0 { continue }
+        part.animation_timer += dt
+        ticks = math.floor((part.animation_timer + 0.000000001) / interval) as int
+        if ticks <= 0 { continue }
+        part.animation_timer -= ticks * interval
+        if part.animation_timer < 0.0 { part.animation_timer = 0.0 }
+        part.animation_time += ticks * interval
+        if shown(w, part) { changed = true }
+    }
+    return changed
+}
+
+find_piece(w: *World, id: string) -> *Piece {
+    if id == "" { return null }
+    for (i = 0; i < count(w); i++) {
+        part = at(w, i)
+        if part.id == id && shown(w, part) { return part }
+    }
+    return null
+}
+
+next_screen(w: *World) -> bool {
+    // Preserve source-screen order even after a world has been emptied.
+    total = screen_count(w)
+    if total < 2 { return false }
+    current = -1
+    for (i = 0; i < total; i++) {
+        if screen_name_at(w, i) == w.screen { current = i; break }
+    }
+    next = if current < 0 { 0 } else { (current + 1) % total }
+    w.screen = screen_name_at(w, next)
+    w.revision++
+    select(w, null, false)
+    return true
+}
+
+cell(x: float, y: int, z: float) -> Cell { return Cell { x: x, y: y, z: z } }
+pose(c: Cell, bottom: float) -> Pose { return Pose { cell: c, bottom: bottom } }
+abs(v: float) -> float { return math.abs_float(v) }
+
+same(a: Cell, b: Cell) -> bool {
+    return a.y == b.y && abs(a.x - b.x) < EPSILON && abs(a.z - b.z) < EPSILON
+}
+
+inside(p: Pose) -> bool {
+    return abs(p.cell.x) <= 100000.0 && abs(p.cell.z) <= 100000.0 &&
+    p.cell.y >= -100000 && p.cell.y <= 100000 && abs(p.bottom) <= 100000.0
+}
+
+occupied(w: *World, p: Cell) -> *Piece {
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if shown(w, item) && same(p, item.pos) { return item }
+    }
+    return null
+}
+
+surface_pose(p: *Piece) -> Pose {
+    height = p.size
+    if p.kind == 21 { height *= 0.30 }
+    if p.kind == 22 { height *= 0.134 }
+    return pose(cell(p.pos.x, p.pos.y + 1, p.pos.z), p.bottom + height)
+}
+
+walkable(p: *Piece) -> bool {
+    // VoxelAnimal.qml builds its surface graph from exposed modular blocks
+    // only. Bridge and stepping-stone props remain decorative scenery.
+    return catalog.is_block(p.kind)
+}
+
+set_profile(w: *World, profile: int) {
+    if profile < 0 || profile > 2 || w.profile == profile { return }
+    was_off = w.profile == 0
+    for (i = 0; i < count(w); i++) {
+        part = at(w, i)
+        if catalog.animation_interval(part.kind, w.profile) !=
+            catalog.animation_interval(part.kind, profile) {
+            // QML's interval binding changes the running QTimer interval,
+            // restarting its countdown while preserving the animated phase.
+            part.animation_timer = 0.0
+        }
+    }
+    if profile == 0 {
+        // QML requests one canvas repaint on the profile change, then its
+        // animation timer stops. Preserve the visible peck pose separately
+        // while the gameplay timer is allowed to finish.
+        for (i = 0; i < count(w); i++) {
+            part = at(w, i)
+            if catalog.is_animal(part.kind) {
+                part.peck_frame = part.peck
+                part.walk_timer = 0.0
+            }
+        }
+    }
+    w.profile = profile
+    if was_off && profile > 0 {
+        // QML restarts the current one-shot Timer when animation resumes.
+        // A walking animal has no wander timer until its hop completes.
+        for (i = 0; i < count(w); i++) {
+            part = at(w, i)
+            if catalog.is_animal(part.kind) {
+                if part.walking { part.walk_timer = 0.0 }
+                else { part.wait = part.idle_period }
+            }
+        }
+    }
+    w.revision++
+}
+
+reset_wildlife(part: *Piece) {
+    part.from_pose = pose(part.pos, part.bottom)
+    part.to_pose = part.from_pose
+    part.walking = false
+    part.progress = 0.0
+    part.walk_step = 0.0
+    part.walk_timer = 0.0
+    part.animation_time = 0.0
+    part.animation_timer = 0.0
+    part.peck = 0.0
+    part.peck_frame = 0.0
+    part.sitting = false
+}
+
+insert(w: *World, kind: int, p: Pose, size: float) -> *Piece {
+    if kind < 0 || kind > catalog.CLOUD || !inside(p) { return null }
+    if !remember_screen(w, w.screen) { return null }
+    part = heap.new(Piece)
+    part.pos = p.cell
+    part.bottom = p.bottom
+    part.kind = kind
+    part.style = catalog.id(kind)
+    part.size = size
+    part.screen = w.screen
+    w.serial++
+    serial = w.serial
+    part.id = "native-${os.now_unix_ms()}-${serial}"
+    part.idle_period = 0.0
+    part.wait = 0.0
+    if catalog.is_animal(kind) {
+        // VoxelAnimal.qml first evaluates the Timer's declared 3.2–7.4 s
+        // interval, then Component.onCompleted overwrites it with a 1.2–3.2
+        // s first delay. Keep both draws, in source order; other piece types
+        // do not create a wildlife timer and must not consume random values.
+        _ = math.random_float()
+        part.idle_period = 1.2 + math.random_float() * 2.0
+        part.wait = part.idle_period
+    }
+    reset_wildlife(part)
+    // VoxelAnimal.qml starts facing toward screen-right, independently of its
+    // saved card rotation. Runtime left/right facing is not save data.
+    if catalog.is_animal(kind) { part.animal_facing = 3 }
+    err = list.add(w.contents, part as ptr)
+    if err != "" { free_piece(part); return null }
+    w.revision++
+    return part
+}
+
+place(w: *World, kind: int, p: Pose, size: float) -> *Piece {
+    return insert(w, kind, p, size)
+}
+
+add(w: *World, kind: int, p: Cell) -> *Piece { return place(w, kind, pose(p, p.y * 1.0), 1.0) }
+
+free_piece(part: *Piece) {
+    part.id = ""
+    part.style = ""
+    part.screen = ""
+    heap.free(part)
+}
+
+clear_pieces(w: *World) {
+    for (i = 0; i < count(w); i++) { free_piece(at(w, i)) }
+    list.clear(w.contents)
+    w.anchor = null
+    w.cluster_selected = false
+    w.dragging = false
+    w.revision++
+}
+
+clear(w: *World) {
+    clear_pieces(w)
+    forget_screens(w)
+    w.screen = ""
+}
+
+dispose(w: *World) {
+    clear(w)
+    list.free(w.contents)
+    list.free(w.screen_names)
+    heap.free(w)
+}
+
+connected(w: *World, a: *Piece, b: *Piece) -> bool {
+    delta = a.pos.y - b.pos.y
+    if delta < -1 || delta > 1 { return false }
+    dx = (a.pos.x - a.pos.z) - (b.pos.x - b.pos.z)
+    dy = ((a.pos.x + a.pos.z) - (b.pos.x + b.pos.z)) * 0.5 - (a.bottom - b.bottom) * LEVEL
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+    unit = source_eight / source_grid
+    sa = a.size * catalog.default_scale(a.kind) * unit
+    sb = b.size * catalog.default_scale(b.kind) * unit
+    s = math.max_float(sa, sb)
+    distance = math.sqrt(dx * dx + dy * dy)
+    if delta == 0 { return distance <= s * 2.18 }
+    tolerance = 22.0 / source_grid
+    return (abs(dx) < tolerance && abs(abs(dy) - s) < tolerance) || distance <= s * 1.6
+}
+
+// The caller owns the list. Its entries borrow pieces from this world.
+island(w: *World, part: *Piece) -> ptr {
+    queue = list.new()
+    seen = make([]bool, count(w))
+    _ = list.add(queue, part as ptr)
+    for (j = 0; j < list.size(queue); j++) {
+        here = list.get_raw(queue, j) as *Piece
+        for (i = 0; i < count(w); i++) {
+            if seen[i] { continue }
+            next = at(w, i)
+            if next == part || !shown(w, next) || !connected(w, here, next) { continue }
+            seen[i] = true
+            _ = list.add(queue, next as ptr)
+        }
+    }
+    return queue
+}
+
+select(w: *World, part: *Piece, cluster: bool) {
+    w.dragging = false
+    for (i = 0; i < count(w); i++) { at(w, i).selected = false }
+    w.anchor = part
+    w.cluster_selected = part != null && cluster
+    if part == null { return }
+    part.selected = true
+    if !cluster { return }
+    queue = island(w, part)
+    defer list.free(queue)
+    for (i = 1; i < list.size(queue); i++) {
+        member = list.get_raw(queue, i) as *Piece
+        member.selected = true
+    }
+}
+
+begin_drag(w: *World) {
+    if w.anchor == null { return }
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if item.selected { item.drag_origin = pose(item.pos, item.bottom) }
+    }
+    w.dragging = true
+}
+
+end_drag(w: *World) { w.dragging = false }
+
+destination(p: *Piece, pivot: Cell, dx: float, dy: int, dz: float, lift: float, turn: int) -> Pose {
+    x = p.pos.x - pivot.x
+    z = p.pos.z - pivot.z
+    if turn > 0 { return pose(cell(pivot.x - z + dx, p.pos.y + dy, pivot.z + x + dz), p.bottom + lift) }
+    if turn < 0 { return pose(cell(pivot.x + z + dx, p.pos.y + dy, pivot.z - x + dz), p.bottom + lift) }
+    return pose(cell(p.pos.x + dx, p.pos.y + dy, p.pos.z + dz), p.bottom + lift)
+}
+
+rotation_frame(w: *World) -> (float, float, float, float) {
+    // DesktopWidget.qml rotates projected ground centers. Its elevation
+    // correction uses the selected root card's textScale for the whole
+    // island, which matters when stacked pieces have different sizes.
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+    anchor = w.anchor
+    root_scale = math.max_float(1.0, catalog.default_scale(anchor.kind) * anchor.size)
+    elevation_step = math.round(source_eight * root_scale * 0.5) * 2.0
+    sum_u = 0.0
+    sum_flat_v = 0.0
+    n = 0
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if !item.selected { continue }
+        sum_u += item.pos.x - item.pos.z
+        sum_flat_v += (item.pos.x + item.pos.z) * 0.5 - item.bottom +
+            item.pos.y * elevation_step / source_grid
+        n++
+    }
+    return sum_u / n, sum_flat_v / n, elevation_step, source_grid
+}
+
+rotated_destination(p: *Piece, center_u: float, center_flat_v: float,
+    elevation_step: float, source_grid: float, dx: float, dy: int, dz: float,
+    lift: float, turn: int) -> Pose {
+    u = p.pos.x - p.pos.z
+    flat_v = (p.pos.x + p.pos.z) * 0.5 - p.bottom +
+        p.pos.y * elevation_step / source_grid
+    rotated_u = center_u - 2.0 * (flat_v - center_flat_v)
+    rotated_flat_v = center_flat_v + 0.5 * (u - center_u)
+    if turn < 0 {
+        rotated_u = center_u + 2.0 * (flat_v - center_flat_v)
+        rotated_flat_v = center_flat_v - 0.5 * (u - center_u)
+    }
+    // DesktopCard recomputes both ground centers with Math.round after its
+    // rotated x/y origins are rounded to source logical pixels.
+    rotated_u = math.round(rotated_u * source_grid) / source_grid
+    rotated_flat_v = math.round(rotated_flat_v * source_grid) / source_grid
+    next_y = p.pos.y + dy
+    next_bottom = p.bottom + lift
+    physical_v = rotated_flat_v - next_y * elevation_step / source_grid
+    sum = 2.0 * (physical_v + next_bottom)
+    next_x = (sum + rotated_u) * 0.5 + dx
+    next_z = (sum - rotated_u) * 0.5 + dz
+    return pose(cell(next_x, next_y, next_z), next_bottom)
+}
+
+layer_lift(w: *World, p: *Piece, levels: int) -> float {
+    // DesktopCard's individual Raise/Lower controls move by Style.space(8) *
+    // textScale without the even-pixel rounding used by magnetic stack slots.
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+    text_scale = math.max_float(1.0, catalog.default_scale(p.kind) * p.size)
+    return levels * source_eight * text_scale / source_grid
+}
+
+can_move(w: *World, pivot: Cell, dx: float, dy: int, dz: float, lift: float, turn: int) -> bool {
+    center_u = 0.0
+    center_flat_v = 0.0
+    elevation_step = 0.0
+    source_grid = 1.0
+    if turn != 0 {
+        center_u, center_flat_v, elevation_step, source_grid = rotation_frame(w)
+    }
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if !item.selected { continue }
+        dest = if turn == 0 { destination(item, pivot, dx, dy, dz, lift, turn) }
+            else { rotated_destination(item, center_u, center_flat_v, elevation_step,
+                source_grid, dx, dy, dz, lift, turn) }
+        if (item.locked && !w.cluster_selected) || !inside(dest) { return false }
+    }
+    return true
+}
+
+apply_move(w: *World, pivot: Cell, dx: float, dy: int, dz: float, lift: float,
+    turn: int, size: float, rotate_pieces: bool = true, floor_elevation: bool = false) {
+    center_u = 0.0
+    center_flat_v = 0.0
+    elevation_step = 0.0
+    source_grid = 1.0
+    if turn != 0 { center_u, center_flat_v, elevation_step, source_grid = rotation_frame(w) }
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if !item.selected { continue }
+        dest = if turn == 0 { destination(item, pivot, dx, dy, dz, lift, turn) }
+            else { rotated_destination(item, center_u, center_flat_v, elevation_step,
+                source_grid, dx, dy, dz, lift, turn) }
+        if floor_elevation && dest.cell.y < 0 { dest.cell.y = 0 }
+        item.pos = dest.cell
+        item.bottom = dest.bottom
+        if item == w.anchor { item.size = size }
+        if rotate_pieces { item.facing = (item.facing + turn + 4) % 4 }
+        reset_wildlife(item)
+    }
+    w.revision++
+}
+
+transform(w: *World, dx: float, dy: int, dz: float, turn: int) -> bool {
+    anchor = w.anchor
+    if anchor == null { return false }
+    pivot = anchor.pos
+    rotate_pieces = true
+    if turn != 0 {
+        n = 0
+        x = 0.0
+        z = 0.0
+        for (i = 0; i < count(w); i++) {
+            item = at(w, i)
+            if item.selected { x += item.pos.x; z += item.pos.z; n++ }
+        }
+        if n == 1 && catalog.is_animal(anchor.kind) { return false }
+        pivot = cell(x / n, pivot.y, z / n)
+    }
+    lift = layer_lift(w, anchor, dy)
+    if dy < 0 {
+        for (i = 0; i < count(w); i++) {
+            item = at(w, i)
+            if item.selected {
+                target = destination(item, pivot, dx, dy, dz, lift, turn)
+                if target.cell.y < 0 { return false }
+            }
+        }
+    }
+    if !can_move(w, pivot, dx, dy, dz, lift, turn) { return false }
+    adopt_selected_animals(w)
+    anchor = w.anchor
+    pivot = anchor.pos
+    if turn != 0 {
+        n = 0
+        x = 0.0
+        z = 0.0
+        for (i = 0; i < count(w); i++) {
+            item = at(w, i)
+            if item.selected { x += item.pos.x; z += item.pos.z; n++ }
+        }
+        pivot = cell(x / n, pivot.y, z / n)
+    }
+    lift = layer_lift(w, anchor, dy)
+    if dy < 0 {
+        for (i = 0; i < count(w); i++) {
+            item = at(w, i)
+            if item.selected && destination(item, pivot, dx, dy, dz, lift, turn).cell.y < 0 {
+                return false
+            }
+        }
+    }
+    if !can_move(w, pivot, dx, dy, dz, lift, turn) { return false }
+    apply_move(w, pivot, dx, dy, dz, lift, turn, anchor.size, rotate_pieces)
+    return true
+}
+
+relocate(w: *World, target: Pose, size: float) -> bool {
+    anchor = w.anchor
+    if anchor == null { return false }
+    dx = target.cell.x - anchor.pos.x
+    dz = target.cell.z - anchor.pos.z
+    dy = target.cell.y - anchor.pos.y
+    lift = target.bottom - anchor.bottom
+    if !can_move(w, anchor.pos, dx, dy, dz, lift, 0) { return false }
+    apply_move(w, anchor.pos, dx, dy, dz, lift, 0, size, true,
+        w.cluster_selected && selected_count(w) > 1)
+    return true
+}
+
+drag_relocate(w: *World, target: Pose, size: float) -> bool {
+    anchor = w.anchor
+    if anchor == null || !w.dragging { return false }
+    origin = anchor.drag_origin
+    dx = target.cell.x - origin.cell.x
+    dy = target.cell.y - origin.cell.y
+    dz = target.cell.z - origin.cell.z
+    lift = target.bottom - origin.bottom
+    group = w.cluster_selected && selected_count(w) > 1
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if !item.selected { continue }
+        dest = pose(cell(item.drag_origin.cell.x + dx, item.drag_origin.cell.y + dy,
+            item.drag_origin.cell.z + dz), item.drag_origin.bottom + lift)
+        if group && dest.cell.y < 0 { dest.cell.y = 0 }
+        if (item.locked && !w.cluster_selected) || !inside(dest) { return false }
+    }
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if !item.selected { continue }
+        dest = pose(cell(item.drag_origin.cell.x + dx, item.drag_origin.cell.y + dy,
+            item.drag_origin.cell.z + dz), item.drag_origin.bottom + lift)
+        if group && dest.cell.y < 0 { dest.cell.y = 0 }
+        item.pos = dest.cell
+        item.bottom = dest.bottom
+        if item == anchor { item.size = size }
+        reset_wildlife(item)
+    }
+    w.revision++
+    return true
+}
+
+snap(w: *World, raw: Pose, original_size: float, threshold: float) -> (Pose, float, bool) {
+    anchor = w.anchor
+    if anchor == null { return raw, original_size, false }
+    multiple = false
+    for (i = 0; i < count(w); i++) {
+        item = at(w, i)
+        if item.selected && item != anchor { multiple = true; break }
+    }
+    best = raw
+    best_size = original_size
+    best_distance = threshold
+    found = false
+    for (i = 0; i < count(w); i++) {
+        block = at(w, i)
+        if !shown(w, block) || block.selected || !catalog.is_block(block.kind) { continue }
+        size = original_size
+        if !multiple && catalog.is_block(anchor.kind) { size = block.size }
+        // QML's side-slot step follows the support block's scale for
+        // block-to-block snaps, and the moving card's scale otherwise.
+        step_scale = anchor.size * catalog.default_scale(anchor.kind)
+        if catalog.is_block(anchor.kind) {
+            step_scale = block.size * catalog.default_scale(block.kind)
+        }
+        source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        stack_step = math.round(source_eight * step_scale * 0.5) * 2.0 / source_grid
+        spacing = stack_step
+        for (side = 0; side < 5; side++) {
+            if side > 0 && !catalog.is_block(anchor.kind) &&
+                anchor.kind != catalog.CLOCK && anchor.kind != catalog.CLOUD { break }
+            // QML's top slot uses unitStackY from the same rounded target
+            // scale as its side slots, not the support mesh's physical height.
+            target = pose(cell(block.pos.x, block.pos.y + 1, block.pos.z),
+                block.bottom + stack_step)
+            if side == 1 { target = pose(cell(block.pos.x + spacing, block.pos.y, block.pos.z), block.bottom) }
+            if side == 2 { target = pose(cell(block.pos.x - spacing, block.pos.y, block.pos.z), block.bottom) }
+            if side == 3 { target = pose(cell(block.pos.x, block.pos.y, block.pos.z + spacing), block.bottom) }
+            if side == 4 { target = pose(cell(block.pos.x, block.pos.y, block.pos.z - spacing), block.bottom) }
+            dx = target.cell.x - raw.cell.x
+            dz = target.cell.z - raw.cell.z
+            u = dx - dz
+            v = (dx + dz) * 0.5 - (target.bottom - raw.bottom) * LEVEL
+            distance = math.sqrt(u * u + v * v)
+            // DesktopCard accepts a candidate at exactly its snap radius
+            // (distance <= threshold); keep the first candidate on ties.
+            if distance > best_distance || (found && distance >= best_distance) { continue }
+            if snap_slot_occupied(w, target) { continue }
+            if !can_move(w, anchor.pos, target.cell.x - anchor.pos.x, target.cell.y - anchor.pos.y,
+                target.cell.z - anchor.pos.z, target.bottom - anchor.bottom, 0) { continue }
+            best = target
+            best_size = size
+            best_distance = distance
+            found = true
+        }
+    }
+    return best, best_size, found
+}
+
+// Match the original QML slot test in projected canvas pixels. Free drags can
+// overlap, but a magnetic snap only targets an unoccupied slot.
+snap_slot_occupied(w: *World, target: Pose) -> bool {
+    for (i = 0; i < count(w); i++) {
+        other = at(w, i)
+        if !shown(w, other) || other.selected { continue }
+        dx = (other.pos.x - other.pos.z) - (target.cell.x - target.cell.z)
+        dy = (other.pos.x + other.pos.z - target.cell.x - target.cell.z) * 0.5 -
+            (other.bottom - target.bottom)
+        source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        distance_squared = (dx * dx + dy * dy) * source_grid * source_grid
+        if distance_squared < 400.0 { return true }
+        if other.pos.y == target.cell.y && distance_squared < 784.0 { return true }
+    }
+    return false
+}
+
+adopt_animal_position(w: *World, part: *Piece) {
+    if !catalog.is_animal(part.kind) { return }
+    current = part.from_pose
+    if part.walking {
+        // Freeze the animal where its QML walk currently draws it. Choosing
+        // only the nearer endpoint made a click or drag visibly jump by half
+        // a hop before the player could edit it.
+        progress = math.clamp_float(part.progress, 0.0, 1.0)
+        eased = 2.0 * progress * progress
+        if progress >= 0.5 {
+            rest = 1.0 - progress
+            eased = 1.0 - 2.0 * rest * rest
+        }
+        // Recovery hops set card.elevation to targetElev before starting the
+        // QML animation, even during its first half.
+        level = part.to_pose.cell.y
+        source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        hop = 7.0 / source_grid
+        if part.kind == 10 { hop = 10.0 / source_grid }
+        current = pose(cell(
+            part.from_pose.cell.x + (part.to_pose.cell.x - part.from_pose.cell.x) * eased,
+            level,
+            part.from_pose.cell.z + (part.to_pose.cell.z - part.from_pose.cell.z) * eased),
+            part.from_pose.bottom + (part.to_pose.bottom - part.from_pose.bottom) * eased +
+                math.sin(eased * 3.141592653589793) * hop)
+    }
+    if !same(part.pos, current.cell) || part.bottom != current.bottom { w.revision++ }
+    part.pos = current.cell
+    part.bottom = current.bottom
+    reset_wildlife(part)
+}
+
+adopt_selected_animals(w: *World) {
+    for (i = 0; i < count(w); i++) {
+        part = at(w, i)
+        if part.selected && catalog.is_animal(part.kind) {
+            adopt_animal_position(w, part)
+        }
+    }
+}
+
+resize(w: *World, delta: float) -> bool {
+    if w.anchor == null { return false }
+    return resize_to(w, w.anchor.size + delta)
+}
+
+resize_to(w: *World, requested: float) -> bool {
+    part = w.anchor
+    if part == null || part.locked { return false }
+    scale = catalog.default_scale(part.kind)
+    size = math.clamp_float(requested, 0.6 / scale, 5.0 / scale)
+    if size == part.size { return false }
+    if catalog.is_animal(part.kind) { adopt_animal_position(w, part) }
+    // DesktopCard.qml leaves x/y fixed while textScale changes, so its
+    // ground anchor moves by half the width delta and the height-anchor delta.
+    // Convert those source-pixel deltas back into the imported world grid.
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    source_grid = math.max_float(1.0, math.round(source_eight * 3.6 * 0.5) * 2.0)
+    old_scale = scale * part.size
+    new_scale = scale * size
+    old_width = 0.0
+    new_width = 0.0
+    old_anchor_y = 0.0
+    new_anchor_y = 0.0
+    if catalog.is_block(part.kind) {
+        old_voxel = math.round(source_eight * old_scale * 0.5) * 2.0
+        new_voxel = math.round(source_eight * new_scale * 0.5) * 2.0
+        old_width = math.round(old_voxel * 2.4 * 0.5) * 2.0
+        new_width = math.round(new_voxel * 2.4 * 0.5) * 2.0
+        old_anchor_y = old_width * (1.7 / 2.4)
+        new_anchor_y = new_width * (1.7 / 2.4)
+    } else if catalog.is_tree(part.kind) {
+        old_voxel = math.round(source_eight * old_scale * 0.5) * 2.0
+        new_voxel = math.round(source_eight * new_scale * 0.5) * 2.0
+        old_width = old_voxel * 4.8
+        new_width = new_voxel * 4.8
+        old_anchor_y = old_voxel * 7.2 * (5.0 / 6.0)
+        new_anchor_y = new_voxel * 7.2 * (5.0 / 6.0)
+    } else if catalog.is_animal(part.kind) {
+        old_width = source_eight * 4.0 * old_scale
+        new_width = source_eight * 4.0 * new_scale
+        old_anchor_y = source_eight * 4.0 * old_scale * 0.78
+        new_anchor_y = source_eight * 4.0 * new_scale * 0.78
+    } else if catalog.is_prop(part.kind) {
+        old_voxel = math.round(source_eight * old_scale * 0.5) * 2.0
+        new_voxel = math.round(source_eight * new_scale * 0.5) * 2.0
+        old_width = math.round(old_voxel * 3.6 * 0.5) * 2.0
+        new_width = math.round(new_voxel * 3.6 * 0.5) * 2.0
+        old_height = math.round(old_voxel * 4.4 * 0.5) * 2.0
+        new_height = math.round(new_voxel * 4.4 * 0.5) * 2.0
+        old_anchor_y = old_height * 0.75
+        new_anchor_y = new_height * 0.75
+    } else if part.kind == catalog.CLOCK {
+        old_width = source_eight * (270.0 / 8.0) * old_scale
+        new_width = source_eight * (270.0 / 8.0) * new_scale
+        old_anchor_y = source_eight * (120.0 / 8.0) * old_scale * 0.5
+        new_anchor_y = source_eight * (120.0 / 8.0) * new_scale * 0.5
+    } else if part.kind == catalog.CLOUD {
+        old_width = source_eight * (56.0 / 8.0) * old_scale
+        new_width = source_eight * (56.0 / 8.0) * new_scale
+        old_anchor_y = source_eight * (34.0 / 8.0) * old_scale * 0.72
+        new_anchor_y = source_eight * (34.0 / 8.0) * new_scale * 0.72
+    }
+    center_x = (new_width - old_width) * 0.5 / source_grid
+    anchor_y = (new_anchor_y - old_anchor_y) / source_grid
+    part.pos.x += center_x * 0.5 - anchor_y
+    part.pos.z -= center_x * 0.5 + anchor_y
+    part.size = size
+    w.revision++
+    return true
+}
+
+toggle_lock(w: *World) -> bool {
+    part = w.anchor
+    if part == null { return false }
+    part.locked = !part.locked
+    return true
+}
+
+remove_selection(w: *World) -> bool {
+    if w.anchor == null { return false }
+    if !w.cluster_selected {
+        for (i = 0; i < count(w); i++) {
+            part = at(w, i)
+            if part.selected && part.locked { return false }
+        }
+    }
+    for (i = count(w) - 1; i >= 0; i--) {
+        part = at(w, i)
+        if part.selected {
+            list.remove(w.contents, i)
+            free_piece(part)
+        }
+    }
+    w.anchor = null
+    w.revision++
+    return true
+}
+
+// Match Service.qml's remove(id): remove exactly that card from any source
+// screen, including a locked card. This is the programmatic service action;
+// toolbar removal continues to use remove_selection's lock rules.
+remove_id(w: *World, id: string) -> bool {
+    if id == "" { return false }
+    removed = false
+    removed_selection = false
+    for (i = count(w) - 1; i >= 0; i--) {
+        part = at(w, i)
+        if part.id != id { continue }
+        if part.selected { removed_selection = true }
+        list.remove(w.contents, i)
+        free_piece(part)
+        removed = true
+    }
+    if !removed { return false }
+    if removed_selection { select(w, null, false) }
+    w.revision++
+    return true
+}
+
+seed(w: *World) {
+    for (x = -3; x <= 3; x++) {
+        for (z = -3; z <= 3; z++) {
+            distance = x * x + z * z
+            if distance > 15 { continue }
+            kind = 0
+            if (x == 1 || x == 2) && z <= 0 && z >= -2 { kind = 8 }
+            if x == 0 && z >= 0 { kind = 9 }
+            _ = add(w, kind, cell(x, 0, z))
+            if distance <= 9 { _ = add(w, 1, cell(x, -1, z)) }
+            if distance <= 4 { _ = add(w, 6, cell(x, -2, z)) }
+        }
+    }
+    _ = add(w, 23, cell(-2, 1, -2))
+    _ = add(w, 25, cell(0, 1, -2))
+    _ = add(w, 26, cell(-3, 1, 0))
+    _ = add(w, 27, cell(3, 1, 1))
+    _ = add(w, 18, cell(1, 1, 2))
+    _ = add(w, 15, cell(1, 1, 1))
+    _ = add(w, 19, cell(-2, 1, 2))
+    _ = add(w, 10, cell(-1, 1, 0))
+    _ = add(w, 11, cell(2, 1, 1))
+    _ = add(w, 13, cell(-2, 1, 0))
+    _ = add(w, 28, cell(4, 3, -3))
+}
+
+// Keep platform choice separate from environment lookup so the path policy
+// can be tested on every host and shared by world and settings files.
+default_state_dir_for(target_os: string, state_home: string,
+    local_app_data: string, home: string) -> string {
+    if state_home != null && state_home != "" {
+        return path.join(state_home, "voxel")
+    }
+    if target_os == "windows" && local_app_data != null && local_app_data != "" {
+        return path.join(local_app_data, "Voxel")
+    }
+    if home != null && home != "" {
+        if target_os == "darwin" {
+            return path.join(home, "Library/Application Support/Voxel")
+        }
+        return path.join(home, ".local/state/voxel")
+    }
+    return ""
+}
+
+default_state_dir() -> string {
+    state_home = os.os_getenv("XDG_STATE_HOME")
+    local_app_data = os.os_getenv("LOCALAPPDATA")
+    home = os.os_getenv("HOME")
+    when target.os == "windows" {
+        return default_state_dir_for("windows", state_home, local_app_data, home)
+    } else when target.os == "darwin" {
+        return default_state_dir_for("darwin", state_home, local_app_data, home)
+    } else when target.os == "freebsd" {
+        return default_state_dir_for("freebsd", state_home, local_app_data, home)
+    } else {
+        return default_state_dir_for("linux", state_home, local_app_data, home)
+    }
+}
+
+default_file_for(target_os: string, override: string, state_home: string,
+    local_app_data: string, home: string) -> string {
+    if override != null && override != "" { return override }
+    base = default_state_dir_for(target_os, state_home, local_app_data, home)
+    if base != "" { return path.join(base, "world.json") }
+    return "world.json"
+}
+
+default_file() -> string {
+    override = os.os_getenv("VOXEL_WORLD")
+    if override != null && override != "" { return override }
+    base = default_state_dir()
+    if base != "" { return path.join(base, "world.json") }
+    return "world.json"
+}
+
+// The original Omarchy service used this fixed Linux state path. Import it
+// automatically only when the new native save is absent; callers leave the
+// source file intact and persist the converted world at default_file().
+legacy_default_file() -> string {
+    when target.os == "linux" {
+        home = os.os_getenv("HOME")
+        if home != null && home != "" {
+            return path.join(home, ".local/state/omarchy/voxel/widgets.json")
+        }
+    }
+    return ""
+}
+
+get(obj: ptr, key: string) -> ptr { return json.json_object_get_raw(obj, key) }
+
+integer(obj: ptr, key: string) -> int { return json.json_get_int(get(obj, key)) }
+
+profile_of(doc: ptr) -> int {
+    name = json.json_get_string_raw(get(doc, "animationLevel"))
+    if name == "none" { return 0 }
+    if name == "high" { return 2 }
+    return 1
+}
+
+snapshot(w: *World) -> (string, string) {
+    doc = json.obj()
+    defer json.json_free(doc)
+    _ = json.set(doc, "version", json.from_int(3))
+    profile = "low"
+    if w.profile == 0 { profile = "none" }
+    if w.profile == 2 { profile = "high" }
+    _ = json.set(doc, "animationLevel", json.str(profile))
+    _ = json.set(doc, "activeScreen", json.str(w.screen))
+    screens = json.arr()
+    for (i = 0; i < screen_count(w); i++) {
+        _ = json.push(screens, json.str(screen_name_at(w, i)))
+    }
+    _ = json.set(doc, "screens", screens)
+    if w.source_ui_scale != 1.0 {
+        _ = json.set(doc, "sourceUiScale", json.num(w.source_ui_scale))
+    }
+    items = json.arr()
+    for (i = 0; i < count(w); i++) {
+        part = at(w, i)
+        obj = json.obj()
+        _ = json.set(obj, "style", json.str(part.style))
+        _ = json.set(obj, "id", json.str(part.id))
+        _ = json.set(obj, "screen", json.str(part.screen))
+        _ = json.set(obj, "bottom", json.num(part.bottom))
+        _ = json.set(obj, "x", json.num(part.pos.x))
+        _ = json.set(obj, "y", json.from_int(part.pos.y))
+        _ = json.set(obj, "z", json.num(part.pos.z))
+        _ = json.set(obj, "rotation", json.from_int(part.facing))
+        _ = json.set(obj, "size", json.num(part.size))
+        locked = 0
+        if part.locked { locked = 1 }
+        _ = json.set(obj, "locked", json.boolean(locked))
+        _ = json.push(items, obj)
+    }
+    _ = json.set(doc, "pieces", items)
+    return json.encode(doc)
+}
+
+save(w: *World, file: string) -> string {
+    payload, encode_error = snapshot(w)
+    if encode_error != "" { return encode_error }
+    dir = path.dirname(file)
+    if dir != "" && dir != "." {
+        dir_error = fs.mkdir_p(dir)
+        if dir_error != "" { return dir_error }
+    }
+    return fs.write_atomic(file, string.bytes(payload))
+}
+
+load(w: *World, file: string) -> string {
+    if fs.exists(file) == 0 { return "missing" }
+    _, error = read_world(w, file, NATIVE_SAVE)
+    return error
+}
+
+// An explicit import leaves the original Quickshell save untouched.
+load_legacy(w: *World, file: string, spacing: float = 1.0) -> string {
+    _, error = read_world(w, file, QUICKSHELL_SAVE, spacing)
+    return error
+}
+
+// A picker may return either format. A failed open preserves the current world.
+open(w: *World, file: string, spacing: float = 1.0) -> (bool, string) {
+    return read_world(w, file, ANY_SAVE, spacing)
+}
+
+legacy_space(pixels: float, spacing: float) -> float {
+    return math.max_float(1.0, math.round(pixels * spacing))
+}
+
+// Reconstruct the original ground anchor from the QML card dimensions.
+legacy_pose(obj: ptr, kind: int, scale: float, spacing: float) -> Pose {
+    spacing_eight = legacy_space(8.0, spacing)
+    grid = math.round(spacing_eight * catalog.default_scale(0) * 0.5) * 2.0
+    tile = math.round(spacing_eight * scale * 0.5) * 2.0
+    width = math.round(tile * 1.8) * 2.0
+    height = math.round(tile * 2.2) * 2.0
+    anchor = 0.75
+    if catalog.is_block(kind) {
+        width = math.round(tile * 1.2) * 2.0
+        height = width
+        anchor = 1.7 / 2.4
+    } else if catalog.is_tree(kind) {
+        width = tile * 4.8
+        height = tile * 7.2
+        anchor = 5.0 / 6.0
+    } else if catalog.is_animal(kind) {
+        width = legacy_space(32.0, spacing) * scale
+        height = width
+        anchor = 0.78
+    } else if kind == catalog.CLOCK {
+        width = legacy_space(270.0, spacing) * scale
+        height = legacy_space(120.0, spacing) * scale
+        anchor = 0.5
+    } else if kind == catalog.CLOUD {
+        width = legacy_space(56.0, spacing) * scale
+        height = legacy_space(34.0, spacing) * scale
+        anchor = 0.72
+    }
+    pixel_x = json.json_get_number(get(obj, "x")) + width * 0.5
+    pixel_y = json.json_get_number(get(obj, "y")) + height * anchor
+    elevation = integer(obj, "elevation")
+    // A small animal still occupies a full terrain tier. The scale of a
+    // block, on the other hand, sets the spacing of other blocks it stacks
+    // with. The horizontal inverse projection preserves either screen anchor.
+    bottom = elevation * 1.0
+    if catalog.is_block(kind) { bottom = elevation * tile / grid }
+    u = pixel_x / grid
+    v = pixel_y / grid + bottom * LEVEL
+    return pose(cell(v + u * 0.5, elevation, v - u * 0.5), bottom)
+}
+
+field_number(obj: ptr, key: string) -> bool { return json.json_type(get(obj, key)) == json.JSON_NUMBER }
+
+read_world(w: *World, file: string, mode: int, spacing: float = 1.0) -> (bool, string) {
+    source, read_error = fs.read(file)
+    if read_error != "" { return false, read_error }
+    doc, parse_error = json.parse(source)
+    if parse_error != "" { return false, parse_error }
+    defer json.json_free(doc)
+    version = integer(doc, "version")
+    legacy = mode == QUICKSHELL_SAVE || (mode == ANY_SAVE && version == 0 &&
+        (json.json_type(doc) == json.JSON_ARRAY || json.json_type(get(doc, "widgets")) == json.JSON_ARRAY))
+    items = get(doc, "pieces")
+    if legacy {
+        if !(spacing > 0.0 && spacing - spacing == 0.0) {
+            return true, "Original UI scale must be a finite positive number"
+        }
+        items = get(doc, "widgets")
+        if json.json_type(doc) == json.JSON_ARRAY { items = doc }
+    } else if version != 1 && version != 2 && version != 3 {
+        return false, "Unsupported world version"
+    }
+    if json.json_type(items) != json.JSON_ARRAY { return false, "Missing piece array" }
+    incoming = new()
+    defer dispose(incoming)
+    if !legacy && version >= 3 {
+        screens = get(doc, "screens")
+        if json.json_type(screens) != json.JSON_ARRAY { return false, "Missing screen list" }
+        for (i = 0; i < json.json_array_size(screens); i++) {
+            raw_name = json.json_array_get_raw(screens, i)
+            if json.json_type(raw_name) != json.JSON_STRING {
+                return false, "Invalid screen name at entry ${i + 1}"
+            }
+            name, _ = json.get_string(raw_name)
+            if !remember_screen(incoming, name) { return false, "Unable to retain screen list" }
+        }
+    }
+    if legacy {
+        incoming.source_ui_scale = spacing
+    } else if field_number(doc, "sourceUiScale") {
+        saved_ui_scale = json.json_get_number(get(doc, "sourceUiScale"))
+        if saved_ui_scale > 0.0 && saved_ui_scale <= 100.0 &&
+            saved_ui_scale - saved_ui_scale == 0.0 {
+            incoming.source_ui_scale = saved_ui_scale
+        }
+    }
+    for (i = 0; i < json.json_array_size(items); i++) {
+        obj = json.json_array_get_raw(items, i)
+        id, id_error = json.get_string(get(obj, "id"))
+        style, style_error = json.get_string(get(obj, "style"))
+        if legacy {
+            // Service.loadFromText skips malformed individual widget entries
+            // and continues loading the valid records around them.
+            if json.json_type(obj) != json.JSON_OBJECT || id_error != "" || id == "" ||
+                style_error != "" || style == "" { continue }
+        } else if style_error != "" || style == "" {
+            return false, "Missing style at piece ${i + 1}"
+        }
+        kind = catalog.find(style)
+        // Quickshell renders an unrecognised style as a grass card. Keep the
+        // actual style key for round trips and show the same fallback.
+        if kind < 0 { kind = 0 }
+        screen, _ = json.get_string(get(obj, "screen"))
+        incoming.screen = screen
+        direction = integer(obj, "rotation") % 4
+        size = json.json_get_number(get(obj, "size"))
+        target = pose(cell(0.0, 0, 0.0), 0.0)
+        if legacy {
+            scale = 2.2
+            if field_number(obj, "scale") {
+                saved_scale = json.json_get_number(get(obj, "scale"))
+                // QML uses Number(e.scale || 2.2), so zero follows the same
+                // default path as a missing or otherwise falsy scale.
+                if saved_scale != 0.0 { scale = saved_scale }
+            }
+            scale = math.clamp_float(scale, 0.6, 5.0)
+            target = legacy_pose(obj, kind, scale, spacing)
+            size = scale / catalog.default_scale(kind)
+            direction = (integer(obj, "rotation") / 90) % 4
+        } else {
+            if !field_number(obj, "x") || !field_number(obj, "z") || json.json_is_integer(get(obj, "y")) == 0 {
+                return false, "Invalid position at piece ${i + 1}"
+            }
+            y = integer(obj, "y")
+            bottom = y * 1.0
+            if version == 2 {
+                if !field_number(obj, "bottom") { return false, "Invalid height at piece ${i + 1}" }
+                bottom = json.json_get_number(get(obj, "bottom"))
+            }
+            target = pose(cell(json.json_get_number(get(obj, "x")), y, json.json_get_number(get(obj, "z"))), bottom)
+        }
+        if size <= 0.0 || size > 5.0 { size = 1.0 }
+        // Saved overlapping pieces are intentional or reflect legacy card
+        // geometry. Loading never moves them to another tier to resolve it.
+        part = insert(incoming, kind, target, size)
+        if part == null { return false, "Out of range or unable to allocate piece ${i + 1}" }
+        if id != "" { part.id = id }
+        part.style = style
+        part.facing = (direction + 4) % 4
+        part.locked = json.json_get_bool(get(obj, "locked")) == 1
+        reset_wildlife(part)
+    }
+    incoming.profile = profile_of(doc)
+    incoming.screen = ""
+    if screen_count(incoming) > 0 { incoming.screen = screen_name_at(incoming, 0) }
+    if !legacy && json.json_type(get(doc, "activeScreen")) == json.JSON_STRING {
+        active, _ = json.get_string(get(doc, "activeScreen"))
+        if active != "" || screen_count(incoming) == 0 {
+            if !remember_screen(incoming, active) { return false, "Unable to retain active screen" }
+        }
+        incoming.screen = active
+    }
+    replace(w, incoming)
+    return legacy, ""
+}
+
+// Transfer a successfully loaded world into the active slot. The caller
+// still owns the incoming container, which is now empty.
+replace(w: *World, incoming: *World) {
+    clear(w)
+    old_list = w.contents
+    old_screens = w.screen_names
+    w.contents = incoming.contents
+    w.screen_names = incoming.screen_names
+    incoming.contents = old_list
+    incoming.screen_names = old_screens
+    w.serial = incoming.serial
+    w.profile = incoming.profile
+    w.screen = incoming.screen
+    w.source_ui_scale = incoming.source_ui_scale
+}

@@ -1,0 +1,256 @@
+import std.math
+import std.string
+import std.os
+import toolbar
+import ui
+import vg
+
+exports(Controls, draw, hit, set_hover, set_pressed, set_foreground, animating)
+
+const SPACING = 23.0
+const MARGIN = 12.0
+
+struct Handle {
+    x: float
+    y: float
+    visible: bool
+    radius: float
+    glyph: ptr
+    hot_glyph: ptr
+}
+
+struct Controls {
+    scene: ptr
+    items: Handle[6]
+    hovered_action: int
+    hovering: bool
+    group: bool
+    press_action: int
+    press_angle: float
+    press_from: float
+    press_to: float
+    press_started: long
+    press_held: bool
+    press_animating: bool
+    hover_alpha: float[6]
+    hover_from: float[6]
+    hover_to: float[6]
+    hover_started: long[6]
+    hover_animating: bool[6]
+}
+
+action(index: int) -> int {
+    if index == 0 { return toolbar.RAISE }
+    if index == 1 { return toolbar.LOWER }
+    if index == 2 { return toolbar.TURN_LEFT }
+    if index == 3 { return toolbar.TURN_RIGHT }
+    if index == 4 { return toolbar.REMOVE }
+    return toolbar.RESIZE
+}
+
+hit(controls: *Controls, x: float, y: float) -> int {
+    for (i = 0; i < controls.items.len; i++) {
+        marker = controls.items[i]
+        if !marker.visible { continue }
+        dx = x - marker.x
+        dy = y - marker.y
+        if dx * dx + dy * dy <= marker.radius * marker.radius { return action(i) }
+    }
+    return -1
+}
+
+set_hover(controls: *Controls, x: float, y: float) -> bool {
+    update_hover_animation(controls)
+    next = hit(controls, x, y)
+    hovering = next >= 0
+    changed = next != controls.hovered_action || hovering != controls.hovering
+    controls.hovered_action = next
+    controls.hovering = hovering
+    for (i = 2; i <= 4; i++) {
+        target = if hovering && next == action(i) { 1.0 } else { 0.0 }
+        if target != controls.hover_to[i] {
+            controls.hover_from[i] = controls.hover_alpha[i]
+            controls.hover_to[i] = target
+            controls.hover_started[i] = os.now_monotonic_ms()
+            controls.hover_animating[i] = true
+            changed = true
+        }
+    }
+    return changed
+}
+
+set_pressed(controls: *Controls, action_id: int, x: float, y: float, held: bool) -> bool {
+    if held {
+        if action_id != toolbar.TURN_LEFT && action_id != toolbar.TURN_RIGHT { return false }
+        if hit(controls, x, y) != action_id { return false }
+        update_press(controls)
+        controls.press_action = action_id
+        controls.press_from = controls.press_angle
+        controls.press_to = if action_id == toolbar.TURN_LEFT { -45.0 } else { 45.0 }
+        controls.press_started = os.now_monotonic_ms()
+        controls.press_held = true
+        controls.press_animating = true
+        return true
+    }
+    if !controls.press_held { return false }
+    update_press(controls)
+    controls.press_from = controls.press_angle
+    controls.press_to = 0.0
+    controls.press_started = os.now_monotonic_ms()
+    controls.press_held = false
+    controls.press_animating = true
+    return true
+}
+
+set_foreground(controls: *Controls, foreground: int) {
+    if controls.scene == null { return }
+    ink = color_string(foreground)
+    for (i = 1; i <= 4; i++) {
+        if i == 1 { vg.fill(controls.items[i].glyph, ink) }
+        else { vg.stroke(controls.items[i].glyph, ink, 1.8) }
+    }
+}
+
+animating(controls: *Controls) -> bool {
+    if controls.press_animating { return true }
+    for (i = 2; i <= 4; i++) {
+        if controls.hover_animating[i] { return true }
+    }
+    return false
+}
+
+update_hover_animation(controls: *Controls) {
+    now = os.now_monotonic_ms()
+    for (i = 2; i <= 4; i++) {
+        if !controls.hover_animating[i] { continue }
+        t = math.clamp_float((now - controls.hover_started[i]) / 100.0, 0.0, 1.0)
+        controls.hover_alpha[i] = controls.hover_from[i] +
+            (controls.hover_to[i] - controls.hover_from[i]) * t
+        if t >= 1.0 {
+            controls.hover_animating[i] = false
+            controls.hover_alpha[i] = controls.hover_to[i]
+        }
+    }
+}
+
+update_press(controls: *Controls) {
+    if !controls.press_animating { return }
+    t = math.clamp_float((os.now_monotonic_ms() - controls.press_started) / 120.0, 0.0, 1.0)
+    controls.press_angle = controls.press_from + (controls.press_to - controls.press_from) * t
+    if t >= 1.0 {
+        controls.press_animating = false
+        if !controls.press_held {
+            controls.press_angle = 0.0
+            controls.press_action = -1
+        }
+    }
+}
+
+draw(controls: *Controls, canvas: int, width: int, height: int,
+    left: float, top: float, right: float, bottom: float, enabled: bool, group: bool,
+    animal: bool, accent: int, foreground: int, opacity: float) {
+    controls.group = group
+    update_press(controls)
+    update_hover_animation(controls)
+    for (i = 0; i < controls.items.len; i++) { controls.items[i].visible = false }
+    if controls.scene == null {
+        if !enabled || opacity <= 0.0 { return }
+        controls.scene = toolbar.vector_scene(canvas)
+        root = vg.vg_root(controls.scene)
+        foreground_ink = color_string(foreground)
+        accent_ink = color_string(accent)
+        remove_ink = "#ef4444"
+        for (i = 0; i < controls.items.len; i++) {
+            controls.items[i].glyph = toolbar.vector_symbol(root, action(i),
+                if i == 0 || i == 5 { accent_ink } else { foreground_ink })
+            hot_ink = if i == 4 { remove_ink } else { accent_ink }
+            controls.items[i].hot_glyph = toolbar.vector_symbol(root, action(i), hot_ink)
+        }
+    }
+    if !enabled || opacity <= 0.0 || right < 0.0 || bottom < 0.0 || left > width || top > height ||
+    width < 2.0 * MARGIN + 2.0 * SPACING || height < 2.0 * MARGIN + 3.0 * SPACING {
+        if controls.scene != null {
+            for (i = 0; i < controls.items.len; i++) {
+                glyph = controls.items[i].glyph
+                if glyph != null { vg.opacity(glyph, 0.0) }
+                hot_glyph = controls.items[i].hot_glyph
+                if hot_glyph != null { vg.opacity(hot_glyph, 0.0) }
+            }
+            vg.vg_flush(controls.scene)
+        }
+        return
+    }
+
+    x1 = math.clamp_float(left, MARGIN, width - MARGIN - SPACING)
+    x2 = math.clamp_float(right, x1 + SPACING, width - MARGIN)
+    y1 = math.clamp_float(top, MARGIN, height - MARGIN - SPACING)
+    end = math.clamp_float(x2, MARGIN + 2.0 * SPACING, width - MARGIN)
+    buttons_y = y1
+    if !group && end - 2.0 * SPACING - x1 < SPACING {
+        buttons_y = y1 - SPACING
+        if buttons_y < MARGIN {
+            buttons_y = y1
+            y1 += SPACING
+        }
+    }
+    y2 = math.clamp_float(bottom, y1 + SPACING, height - MARGIN)
+    set_marker(controls, 0, x1, y1, !group, opacity)
+    set_marker(controls, 1, x1, y2, !group, opacity)
+    set_marker(controls, 2, end - 2.0 * SPACING, buttons_y, group || !animal, opacity)
+    set_marker(controls, 3, end - SPACING, buttons_y, group || !animal, opacity)
+    set_marker(controls, 4, end, buttons_y, true, opacity)
+    set_marker(controls, 5, x2, y2, !group, opacity)
+
+    for (i = 0; i < controls.items.len; i++) {
+        marker = controls.items[i]
+        if !marker.visible { continue }
+        hot = controls.hover_alpha[i]
+        dark = ui.is_dark_mode() == 1
+        background = if dark { 0x1e293b } else { 0xf8fafc }
+        bg_r = ((background >> 16) & 255) / 255.0
+        bg_g = ((background >> 8) & 255) / 255.0
+        bg_b = (background & 255) / 255.0
+        ink = if i == 0 || i == 5 { accent } else { foreground }
+        border_alpha = if i == 0 || i == 5 { 0.6 } else if group && i >= 2 && i <= 3 { 0.7 } else { 0.3 }
+        hover_ink = if i == 4 { 0xef4444 } else { accent }
+        fill_r = bg_r + (((accent >> 16) & 255) / 255.0 - bg_r) * hot
+        fill_g = bg_g + (((accent >> 8) & 255) / 255.0 - bg_g) * hot
+        fill_b = bg_b + ((accent & 255) / 255.0 - bg_b) * hot
+        border_ink_r = ((ink >> 16) & 255) as float
+        border_ink_g = ((ink >> 8) & 255) as float
+        border_ink_b = (ink & 255) as float
+        border_ink_r += (((hover_ink >> 16) & 255) as float - border_ink_r) * hot
+        border_ink_g += (((hover_ink >> 8) & 255) as float - border_ink_g) * hot
+        border_ink_b += ((hover_ink & 255) as float - border_ink_b) * hot
+        border_alpha += (1.0 - border_alpha) * hot
+        ui.canvas_begin_path(canvas)
+        ui.canvas_arc(canvas, marker.x, marker.y, marker.radius, 0.0, 6.283185307)
+        ui.canvas_close_path(canvas)
+        ui.canvas_fill(canvas, fill_r, fill_g, fill_b, (0.95 - 0.70 * hot) * opacity, 0)
+        ui.canvas_begin_path(canvas)
+        ui.canvas_arc(canvas, marker.x, marker.y, marker.radius, 0.0, 6.283185307)
+        ui.canvas_stroke(canvas, border_ink_r / 255.0, border_ink_g / 255.0,
+            border_ink_b / 255.0, border_alpha * opacity, if group { 1.5 } else { 1.0 })
+    }
+    vg.vg_flush(controls.scene)
+}
+
+set_marker(controls: *Controls, index: int, x: float, y: float, visible: bool, opacity: float) {
+    glyph = controls.items[index].glyph
+    hot_glyph = controls.items[index].hot_glyph
+    hot = controls.hover_alpha[index]
+    radius = if controls.group { 12.0 } else { 9.0 }
+    scale = if controls.group { 0.5833333333 } else { 0.5 }
+    controls.items[index] = Handle { x: x, y: y, visible: visible, radius: radius,
+        glyph: glyph, hot_glyph: hot_glyph }
+    vg.opacity(glyph, if visible { (1.0 - hot) * opacity } else { 0.0 })
+    vg.opacity(hot_glyph, if visible { hot * opacity } else { 0.0 })
+    angle = if controls.press_action == action(index) { controls.press_angle } else { 0.0 }
+    transform = "translate(${x - 12.0 * scale}, ${y - 12.0 * scale}) scale(${scale}) rotate(${angle} 12 12)"
+    if visible { vg.transform(glyph, transform) }
+    if visible { vg.transform(hot_glyph, transform) }
+}
+
+color_string(color: int) -> string {
+    return string.concat("#", string.pad_start(string.from_int_radix(color as long, 16), 6, 48))
+}

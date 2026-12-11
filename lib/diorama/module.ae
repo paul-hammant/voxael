@@ -1,0 +1,3135 @@
+import std.math
+import std.heap
+import std.os
+import std.string
+import std.time.calendar
+import std.list
+import std.sort
+import ui
+import world
+import world(World, Piece, Cell)
+import catalog
+import handles
+import handles(Controls)
+import ae3d.geometry
+import ae3d.cpucanvas
+import ae3d.cpucanvas(CpuCanvas)
+import ae3d.shaderlib(Floats)
+
+extern calloc(count: long, size: long) -> ptr
+extern free(p: ptr)
+extern voxel_localized_date(year: int, month: int, day: int) -> ptr
+
+exports(View, Hit, Bounds, new, dispose, draw, fingerprint, resolve, preview, swatch, pick, grid, units, fit,
+    pick_surface, set_render_scale, set_hover, over_hover, on_border, on_frame_band, update_control_hover,
+    set_control_pressed, set_foreground, controls_animating, card_z_key,
+    snap_bounce, snap_active, projected_stroke_fraction,
+    hover_animating,
+    clamp_selection, LEVEL, MIN_ZOOM, MAX_ZOOM)
+
+const LEVEL = world.LEVEL
+const MIN_ZOOM = 1.0
+const MAX_ZOOM = 86.0
+
+const PI = 3.141592653589793
+const SOLID = 0
+const PARTICLE = 1
+const GLOW = 2
+
+// Depth order for the QML card painter stack. The CPU canvas has one shared
+// z-buffer, so the unused first UV stores a per-card depth offset.
+var g_mesh_depth_bias = 0.0
+var g_visual_scale = 1.0
+var g_visual_center_u = 0.0
+var g_visual_center_v = 0.0
+var g_visual_opacity = 1.0
+
+struct Vec3 {
+    x: float
+    y: float
+    z: float
+}
+
+triple(x: float, y: float, z: float) -> Vec3 { return Vec3 { x: x, y: y, z: z } }
+
+screen_sway(b: *Batch, p: Vec3) -> Vec3 {
+    if b.screen_angle == 0.0 { return p }
+    // Apply a source Item's 2D rotation in projected space while preserving
+    // camera depth; tree sway and cloud card rotation both use this path.
+    u = p.x - p.z
+    v = (p.x + p.z) * 0.5 - p.y * LEVEL
+    pu = b.screen_pivot.x - b.screen_pivot.z
+    pv = (b.screen_pivot.x + b.screen_pivot.z) * 0.5 - b.screen_pivot.y * LEVEL
+    dx = u - pu
+    dy = v - pv
+    co = math.cos(b.screen_angle)
+    si = math.sin(b.screen_angle)
+    ru = pu + co * dx - si * dy
+    rv = pv + si * dx + co * dy
+    depth = p.x + p.z + p.y
+    horizontal = (rv + depth * LEVEL) / (LEVEL + 0.5)
+    vertical = depth - horizontal
+    return triple((horizontal + ru) * 0.5, vertical, (horizontal - ru) * 0.5)
+}
+
+adjust_color(ink: int, luminance: float) -> int {
+    red_value = ((ink >> 16) & 255) as float
+    green_value = ((ink >> 8) & 255) as float
+    blue_value = (ink & 255) as float
+    red = math.clamp_float(red_value * (1.0 + luminance) + 0.5, 0.0, 255.0) as int
+    green = math.clamp_float(green_value * (1.0 + luminance) + 0.5, 0.0, 255.0) as int
+    blue = math.clamp_float(blue_value * (1.0 + luminance) + 0.5, 0.0, 255.0) as int
+    return (red << 16) | (green << 8) | blue
+}
+
+theme_color(name: string, fallback: int) -> int {
+    value = os.os_getenv(name)
+    if value == null { return fallback }
+    value = string.trim(value)
+    length = string.length(value)
+    if length == 7 && string.starts_with(value, "#") == 1 {
+        value = string.substring_n(value, length, 1, length)
+        length = string.length(value)
+    }
+    if length != 6 { return fallback }
+    color, error = string.to_int_radix(value, 16)
+    if error != "" || color < 0 || color > 0xffffff { return fallback }
+    return color as int
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+mix_colour(a: Vec3, b: Vec3, t: float) -> Vec3 {
+    return triple(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t))
+}
+
+shade_colour(colour: Vec3, factor: float) -> Vec3 {
+    return triple(colour.x * factor, colour.y * factor, colour.z * factor)
+}
+
+struct Hit {
+    piece: *Piece
+    side: int // 0 = up, 1 = +x, 2 = +z
+}
+
+struct Bounds {
+    left: float
+    top: float
+    right: float
+    bottom: float
+    valid: bool
+}
+
+struct View {
+    canvas: int
+    width: int
+    height: int
+    zoom: float
+    pan_x: float
+    pan_y: float
+    time: float
+    wind_time: float
+    accent: int
+    foreground: int
+    depth_origin: float
+    depth_scale: float
+    render_scale: int
+    pixel_samples: int
+    benchmark_scale: bool
+    benchmark_timing: bool
+    selection: Bounds
+    selection_frame: Bounds
+    selection_inner: Bounds
+    controls: Controls
+    hover_controls: Controls
+    island_controls: Controls
+    hover_id: string
+    hover_bounds: Bounds
+    hover_outline: Bounds
+    hover_animal: bool
+    hover_opacity: float
+    hover_from: float
+    hover_to: float
+    hover_started: long
+    hover_fading: bool
+    island_bounds: Bounds
+    island_id: string
+    island_revision: long
+    island_pieces: ptr
+    island_geometry: Bounds
+    selected_geometry: Bounds
+    selected_group: bool
+    selected_locked: bool
+    placing: bool
+    dragging: bool
+    rustle_id: string
+    rustle: float
+    prepare_ns: long
+    paint_ns: long
+    pixels: *CpuCanvas
+}
+
+struct Batch {
+    mesh: ptr
+    effects: ptr
+    glows: ptr
+    item: *Piece
+    origin: Vec3
+    size: float
+    zoom: float
+    facing: int
+    accent: int
+    foreground: int
+    block_faces: int
+    outline: bool
+    outline_brightness: float
+    stroke_width_px: float
+    selected: bool
+    probe: bool
+    measure: bool
+    ray_x: float
+    ray_z: float
+    best: float
+    hit: Hit
+    bounds: Bounds
+    clip: Bounds
+    screen_angle: float
+    screen_pivot: Vec3
+    animal_sprite: bool
+    animal_layer: float
+    depth_bias: float
+    tree_layer: float
+}
+
+new() -> *View {
+    view = heap.new(View)
+    view.width = 750
+    view.height = 550
+    view.zoom = 44.0
+    view.depth_scale = 0.004
+    view.render_scale = render_scale()
+    view.pixel_samples = 0
+    view.rustle_id = ""
+    view.accent = theme_color("VOXEL_ACCENT", 0x38bdf8)
+    view.foreground = theme_color("VOXEL_FOREGROUND", 0xece9cc)
+    return view
+}
+
+set_foreground(v: *View, dark: int) -> bool {
+    fallback = if dark == 1 { 0xece9cc } else { 0x1e293b }
+    foreground = theme_color("VOXEL_FOREGROUND", fallback)
+    if v.foreground == foreground { return false }
+    v.foreground = foreground
+    handles.set_foreground(&v.controls, foreground)
+    handles.set_foreground(&v.hover_controls, foreground)
+    handles.set_foreground(&v.island_controls, foreground)
+    return true
+}
+
+render_scale() -> int {
+    value = os.os_getenv("VOXEL_RENDER_SCALE")
+    if value == null { return 2 }
+    value = string.trim(value)
+    if value == "1" { return 1 }
+    if value == "3" { return 3 }
+    return 2
+}
+
+set_render_scale(v: *View, scale: int) -> bool {
+    if scale < 1 || scale > 3 || v.render_scale == scale { return false }
+    v.render_scale = scale
+    return true
+}
+
+dispose(v: *View) {
+    if v.island_pieces != null { list.free(v.island_pieces) }
+    v.hover_id = ""
+    v.island_id = ""
+    v.rustle_id = ""
+    cpucanvas.canvas_free(v.pixels)
+    heap.free(v)
+}
+
+units(v: *View) -> float { return v.zoom }
+
+sx(v: *View) -> float { return v.width * 0.5 + v.pan_x }
+sy(v: *View) -> float { return v.height * 0.53 + v.pan_y }
+
+grid(v: *View, x: float, y: float, layer: int) -> Cell {
+    u = (x - sx(v)) / units(v)
+    k = (y - sy(v)) / units(v) + layer * LEVEL
+    return world.cell(k + u * 0.5, layer, k - u * 0.5)
+}
+
+fit(v: *View, w: *World) {
+    left = 1e9
+    right = -1e9
+    top = 1e9
+    bottom = -1e9
+    near = -1e9
+    far = 1e9
+    for (i = 0; i < world.count(w); i++) {
+        p = world.at(w, i)
+        if !world.shown(w, p) { continue }
+        u = p.pos.x - p.pos.z
+        y = (p.pos.x + p.pos.z) * 0.5 - p.bottom * LEVEL
+        depth = p.pos.x + p.pos.z + p.bottom
+        wide = p.size * 1.3
+        down = p.size * 0.5
+        up = p.size * 2.0
+        if p.kind == catalog.CLOCK {
+            wide = p.size * 3.0
+            down = p.size
+            if p.facing % 2 != 0 {
+                wide = p.size * 1.3
+                up = p.size * 2.8
+                down = up
+            }
+        }
+        if u - wide < left { left = u - wide }
+        if u + wide > right { right = u + wide }
+        if y - up < top { top = y - up }
+        if y + down > bottom { bottom = y + down }
+        if depth > near { near = depth }
+        if depth < far { far = depth }
+    }
+    v.zoom = 44.0
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+    v.depth_origin = 0.0
+    v.depth_scale = 0.004
+    if right < left { return }
+    v.zoom = math.clamp_float((v.width - 50.0) / (right - left), MIN_ZOOM, 44.0)
+    vertical = math.clamp_float((v.height - 50.0) / (bottom - top), MIN_ZOOM, 44.0)
+    if vertical < v.zoom { v.zoom = vertical }
+    v.pan_x = -(left + right) * 0.5 * v.zoom
+    v.pan_y = -(top + bottom) * 0.5 * v.zoom
+    v.depth_origin = (near + far) * 0.5
+    v.depth_scale = 0.48 / math.clamp_float((near - far) * 0.5 + 8.0, 120.0, 100000.0)
+}
+
+rgb(value: int) -> Vec3 {
+    return triple(((value >> 16) & 255) / 255.0, ((value >> 8) & 255) / 255.0, (value & 255) / 255.0)
+}
+
+vertex(mesh: ptr, pos: Vec3, colour: Vec3, opacity: float) -> int {
+    point = pos
+    if g_visual_scale != 1.0 {
+        u = pos.x - pos.z
+        v = (pos.x + pos.z) * 0.5 - pos.y * LEVEL
+        depth = pos.x + pos.z + pos.y
+        u = g_visual_center_u + (u - g_visual_center_u) * g_visual_scale
+        v = g_visual_center_v + (v - g_visual_center_v) * g_visual_scale
+        horizontal = (v + depth * LEVEL) / (LEVEL + 0.5)
+        vertical = depth - horizontal
+        point = triple((horizontal + u) * 0.5, vertical, (horizontal - u) * 0.5)
+    }
+    index = geometry.mesh_push_vertex(mesh, point.x, point.y, point.z,
+        g_mesh_depth_bias, 0.0, colour.x, colour.y, colour.z)
+    opacity *= g_visual_opacity
+    if opacity < 1.0 { geometry.mesh_set_occlusion(mesh, index, opacity) }
+    return index
+}
+
+quad(mesh: ptr, a: Vec3, b: Vec3, c: Vec3, d: Vec3, colour: Vec3, opacity: float = 1.0) {
+    // The CPU canvas pair reads RGB from the normal slot. See PORTING.md.
+    first = vertex(mesh, a, colour, opacity)
+    second = vertex(mesh, b, colour, opacity)
+    third = vertex(mesh, c, colour, opacity)
+    fourth = vertex(mesh, d, colour, opacity)
+    if first < 0 || second < 0 || third < 0 || fourth < 0 { return }
+    _ = geometry.mesh_push_index(mesh, first)
+    _ = geometry.mesh_push_index(mesh, second)
+    _ = geometry.mesh_push_index(mesh, third)
+    _ = geometry.mesh_push_index(mesh, first)
+    _ = geometry.mesh_push_index(mesh, third)
+    _ = geometry.mesh_push_index(mesh, fourth)
+}
+
+mix_point(a: Vec3, b: Vec3, t: float) -> Vec3 {
+    return triple(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.z, b.z, t))
+}
+
+projected_stroke_fraction(zoom: float, nearest: float, stroke_px: float) -> float {
+    if nearest <= 0.000001 || zoom <= 0.0 { return 0.35 }
+    if stroke_px <= 0.0 { stroke_px = 0.8 }
+    return math.min_float(1.0, (stroke_px * 0.5) / (zoom * nearest))
+}
+
+face_stroke_fraction(batch: *Batch, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> float {
+    centre = triple((a.x + b.x + c.x + d.x) * 0.25,
+        (a.y + b.y + c.y + d.y) * 0.25, (a.z + b.z + c.z + d.z) * 0.25)
+    cu = centre.x - centre.z
+    cv = (centre.x + centre.z) * 0.5 - centre.y * LEVEL
+    nearest = 1e9
+    for (i = 0; i < 4; i++) {
+        start = if i == 0 { a } else if i == 1 { b } else if i == 2 { c } else { d }
+        end = if i == 0 { b } else if i == 1 { c } else if i == 2 { d } else { a }
+        mid = mix_point(start, end, 0.5)
+        du = cu - (mid.x - mid.z)
+        dv = cv - ((mid.x + mid.z) * 0.5 - mid.y * LEVEL)
+        distance = math.sqrt(du * du + dv * dv)
+        if distance < nearest { nearest = distance }
+    }
+    // Only the inner half of QML's centered stroke belongs in this face strip;
+    // boundary coverage represents the outer half. Scale by the projected
+    // inradius so small source details keep the same apparent stroke width.
+    stroke_px = batch.stroke_width_px
+    return projected_stroke_fraction(batch.zoom, nearest, stroke_px)
+}
+
+outline_face(mesh: ptr, a: Vec3, b: Vec3, c: Vec3, d: Vec3, ink: Vec3,
+    width: float, brightness: float = 0.75, opacity: float = 1.0) {
+    centre = triple((a.x + b.x + c.x + d.x) * 0.25,
+        (a.y + b.y + c.y + d.y) * 0.25, (a.z + b.z + c.z + d.z) * 0.25)
+    ia = mix_point(a, centre, width)
+    ib = mix_point(b, centre, width)
+    ic = mix_point(c, centre, width)
+    id = mix_point(d, centre, width)
+    // Move the stroke a fraction toward the fixed camera to avoid equal-depth
+    // fragments losing to the face fill in the CPU depth buffer.
+    offset = triple(0.001, 0.001, 0.001)
+    a = triple(a.x + offset.x, a.y + offset.y, a.z + offset.z)
+    b = triple(b.x + offset.x, b.y + offset.y, b.z + offset.z)
+    c = triple(c.x + offset.x, c.y + offset.y, c.z + offset.z)
+    d = triple(d.x + offset.x, d.y + offset.y, d.z + offset.z)
+    ia = triple(ia.x + offset.x, ia.y + offset.y, ia.z + offset.z)
+    ib = triple(ib.x + offset.x, ib.y + offset.y, ib.z + offset.z)
+    ic = triple(ic.x + offset.x, ic.y + offset.y, ic.z + offset.z)
+    id = triple(id.x + offset.x, id.y + offset.y, id.z + offset.z)
+    stroke = shade_colour(ink, brightness)
+    // The four edge strips share eight corners. Emit those corners once and
+    // reuse their indices instead of duplicating 16 vertices across quads.
+    va = vertex(mesh, a, stroke, opacity)
+    vb = vertex(mesh, b, stroke, opacity)
+    vc = vertex(mesh, c, stroke, opacity)
+    vd = vertex(mesh, d, stroke, opacity)
+    via = vertex(mesh, ia, stroke, opacity)
+    vib = vertex(mesh, ib, stroke, opacity)
+    vic = vertex(mesh, ic, stroke, opacity)
+    vid = vertex(mesh, id, stroke, opacity)
+    if va < 0 || vb < 0 || vc < 0 || vd < 0 || via < 0 || vib < 0 || vic < 0 || vid < 0 { return }
+    quad_indices(mesh, va, vb, vib, via)
+    quad_indices(mesh, vb, vc, vic, vib)
+    quad_indices(mesh, vc, vd, vid, vic)
+    quad_indices(mesh, vd, va, via, vid)
+}
+
+quad_indices(mesh: ptr, a: int, b: int, c: int, d: int) {
+    _ = geometry.mesh_push_index(mesh, a)
+    _ = geometry.mesh_push_index(mesh, b)
+    _ = geometry.mesh_push_index(mesh, c)
+    _ = geometry.mesh_push_index(mesh, a)
+    _ = geometry.mesh_push_index(mesh, c)
+    _ = geometry.mesh_push_index(mesh, d)
+}
+
+box(batch: *Batch, x: float, y: float, z: float, width: float, height: float, length: float, ink: int, faces: int = 7, opacity: float = 1.0,
+    left_ink: int = -1, right_ink: int = -1, stroke_ink: int = -1,
+    stroke_opacity: float = 1.0, stroke_fraction: float = -1.0) {
+    cx = x
+    cz = z
+    w = width
+    l = length
+    facing = batch.facing
+    if facing == 1 {
+        cx = 0.0 - z
+        cz = x
+    } else if facing == 2 {
+        cx = 0.0 - x
+        cz = 0.0 - z
+    } else if facing == 3 {
+        cx = z
+        cz = 0.0 - x
+    }
+    if facing % 2 == 1 {
+        w = length
+        l = width
+    }
+    s = batch.size
+    lo_x = batch.origin.x + (cx - w * 0.5) * s
+    hi_x = batch.origin.x + (cx + w * 0.5) * s
+    lo_z = batch.origin.z + (cz - l * 0.5) * s
+    hi_z = batch.origin.z + (cz + l * 0.5) * s
+    lo_y = batch.origin.y + y * s
+    hi_y = lo_y + height * s
+
+    if opacity <= 0.0 { return }
+    if batch.probe {
+        // Intersect the orthographic ray with the box, using y as the ray
+        // parameter. The camera looks from (+x, +y, +z).
+        if batch.item == null || opacity < 1.0 { return }
+        high_x = (hi_x - batch.ray_x) / LEVEL
+        high_z = (hi_z - batch.ray_z) / LEVEL
+        top = hi_y
+        side = 0
+        if high_x < top { top = high_x; side = 1 }
+        if high_z < top { top = high_z; side = 2 }
+        if top >= lo_y && top >= (lo_x - batch.ray_x) / LEVEL &&
+        top >= (lo_z - batch.ray_z) / LEVEL && top >= batch.best {
+            batch.best = top
+            batch.hit = Hit { piece: batch.item, side: side }
+        }
+        return
+    }
+
+    left = lo_x - hi_z
+    right = hi_x - lo_z
+    top = (lo_x + lo_z) * 0.5 - hi_y * LEVEL
+    bottom = (hi_x + hi_z) * 0.5 - lo_y * LEVEL
+    if batch.selected || batch.measure {
+        b = batch.bounds
+        if !b.valid {
+            b = Bounds { left: left, right: right, top: top, bottom: bottom, valid: true }
+        } else {
+            if left < b.left { b.left = left }
+            if right > b.right { b.right = right }
+            if top < b.top { b.top = top }
+            if bottom > b.bottom { b.bottom = bottom }
+        }
+        batch.bounds = b
+    }
+    if batch.mesh == null { return }
+    clip = batch.clip
+    if clip.valid && (right < clip.left || left > clip.right || bottom < clip.top || top > clip.bottom) {
+        return
+    }
+
+    mesh = batch.mesh
+    if opacity < 1.0 {
+        if batch.effects == null { batch.effects = geometry.mesh_create() }
+        mesh = batch.effects
+    }
+    colour = rgb(ink)
+    left_colour = if left_ink >= 0 { rgb(left_ink) } else { shade_colour(colour, 0.72) }
+    right_colour = if right_ink >= 0 { rgb(right_ink) } else { shade_colour(colour, 0.87) }
+    top_stroke = colour
+    left_stroke = left_colour
+    right_stroke = right_colour
+    stroke_brightness = batch.outline_brightness
+    // VoxelProp.qml rotates around the vertical axis and swaps its left/right
+    // palette inks on odd quarter turns. Keep that screen-facing palette
+    // mapping when the same local box is transformed into world coordinates.
+    if facing % 2 == 1 {
+        swap_colour = left_colour
+        left_colour = right_colour
+        right_colour = swap_colour
+        swap_stroke = left_stroke
+        left_stroke = right_stroke
+        right_stroke = swap_stroke
+    }
+    if stroke_ink >= 0 {
+        // Solid CPU-canvas draws do not interpolate vertex occlusion into
+        // their pixel shader. Bake QML's translucent stroke over each face
+        // into its RGB instead of relying on a discarded mesh opacity.
+        stroke_colour = rgb(stroke_ink)
+        top_stroke = mix_colour(colour, stroke_colour, stroke_opacity)
+        left_stroke = mix_colour(left_colour, stroke_colour, stroke_opacity)
+        right_stroke = mix_colour(right_colour, stroke_colour, stroke_opacity)
+        stroke_brightness = 1.0
+    }
+    if batch.animal_sprite {
+        // VoxelAnimal.qml paints each cube's three projected polygons in
+        // sequence. Keep their screen projection, but put each cube on a
+        // camera-facing depth layer so later source parts paint over earlier
+        // ones instead of fighting the CPU z-buffer inside the animal.
+        layer = batch.animal_layer
+        batch.animal_layer += 0.003
+        top_nw = animal_sprite_point(batch, cx - w * 0.5, y + height, cz - l * 0.5, layer)
+        top_ne = animal_sprite_point(batch, cx + w * 0.5, y + height, cz - l * 0.5, layer)
+        top_se = animal_sprite_point(batch, cx + w * 0.5, y + height, cz + l * 0.5, layer)
+        top_sw = animal_sprite_point(batch, cx - w * 0.5, y + height, cz + l * 0.5, layer)
+        bottom_ne = animal_sprite_point(batch, cx + w * 0.5, y, cz - l * 0.5, layer)
+        bottom_se = animal_sprite_point(batch, cx + w * 0.5, y, cz + l * 0.5, layer)
+        bottom_sw = animal_sprite_point(batch, cx - w * 0.5, y, cz + l * 0.5, layer)
+        stroke_fraction = face_stroke_fraction(batch, top_nw, top_ne, top_se, top_sw)
+        if (faces & 1) != 0 {
+            quad(mesh, top_nw, top_ne, top_se, top_sw, colour, opacity)
+            if batch.outline && opacity == 1.0 { outline_face(mesh, top_nw, top_ne, top_se, top_sw, colour, stroke_fraction, batch.outline_brightness) }
+        }
+        if (faces & 4) != 0 {
+            quad(mesh, top_sw, top_se, bottom_se, bottom_sw, left_colour, opacity)
+            stroke_fraction = face_stroke_fraction(batch, top_sw, top_se, bottom_se, bottom_sw)
+            if batch.outline && opacity == 1.0 { outline_face(mesh, top_sw, top_se, bottom_se, bottom_sw, left_colour, stroke_fraction, batch.outline_brightness) }
+        }
+        if (faces & 2) != 0 {
+            quad(mesh, top_ne, bottom_ne, bottom_se, top_se, right_colour, opacity)
+            stroke_fraction = face_stroke_fraction(batch, top_ne, bottom_ne, bottom_se, top_se)
+            if batch.outline && opacity == 1.0 { outline_face(mesh, top_ne, bottom_ne, bottom_se, top_se, right_colour, stroke_fraction, batch.outline_brightness) }
+        }
+        return
+    }
+    // For a fixed orthographic camera, these are the three visible faces.
+    top_nw = screen_sway(batch, triple(lo_x, hi_y, lo_z))
+    top_ne = screen_sway(batch, triple(hi_x, hi_y, lo_z))
+    top_se = screen_sway(batch, triple(hi_x, hi_y, hi_z))
+    top_sw = screen_sway(batch, triple(lo_x, hi_y, hi_z))
+    bottom_ne = screen_sway(batch, triple(hi_x, lo_y, lo_z))
+    bottom_se = screen_sway(batch, triple(hi_x, lo_y, hi_z))
+    bottom_sw = screen_sway(batch, triple(lo_x, lo_y, hi_z))
+    // Convert QML's centered Canvas stroke to a fraction of each projected
+    // face so prop and tree outlines stay the same width under zoom and resize.
+    top_fraction = if stroke_fraction >= 0.0 { stroke_fraction } else { face_stroke_fraction(batch, top_nw, top_ne, top_se, top_sw) }
+    right_fraction = if stroke_fraction >= 0.0 { stroke_fraction } else { face_stroke_fraction(batch, top_ne, bottom_ne, bottom_se, top_se) }
+    left_fraction = if stroke_fraction >= 0.0 { stroke_fraction } else { face_stroke_fraction(batch, top_sw, top_se, bottom_se, bottom_sw) }
+    if (faces & 1) != 0 {
+        quad(mesh, top_nw, top_ne, top_se, top_sw, colour, opacity)
+        if batch.outline && opacity == 1.0 { outline_face(mesh, top_nw, top_ne, top_se, top_sw, top_stroke, top_fraction, stroke_brightness) }
+    }
+    if (faces & 2) != 0 {
+        quad(mesh, top_ne, bottom_ne, bottom_se, top_se, right_colour, opacity)
+        if batch.outline && opacity == 1.0 { outline_face(mesh, top_ne, bottom_ne, bottom_se, top_se, right_stroke, right_fraction, stroke_brightness) }
+    }
+    if (faces & 4) != 0 {
+        quad(mesh, top_sw, top_se, bottom_se, bottom_sw, left_colour, opacity)
+        if batch.outline && opacity == 1.0 { outline_face(mesh, top_sw, top_se, bottom_se, bottom_sw, left_stroke, left_fraction, stroke_brightness) }
+    }
+}
+
+animal_sprite_point(b: *Batch, x: float, y: float, z: float, depth: float) -> Vec3 {
+    return billboard_point(b, x - z, x + z - y, depth)
+}
+
+// The CPU canvas accepts RGB but not a vertex-color stream. Supplying exact
+// face inks here keeps QML's three-tone cube palette without engine changes.
+box3(b: *Batch, x: float, y: float, z: float, width: float, height: float, length: float,
+    top: int, left: int, right: int) {
+    box(b, x, y, z, width, height, length, top, 7, 1.0, left, right)
+}
+
+animal_canvas_cube(b: *Batch, x: float, y: float, size: float, unit: float,
+    top: int, left: int, right: int) {
+    // VoxelAnimal.qml's drawCube is an isometric cube painted in Canvas pixel
+    // coordinates. Equal world extents on all axes reproduce that diamond and
+    // both side polygons. Convert its horizontal center through the animal's
+    // left/right facing while preserving its screen-space vertical center.
+    facing_sign = if b.facing == 1 { -1.0 } else { 1.0 }
+    screen_x = x * unit
+    local_z = facing_sign * screen_x
+    local_y = screen_x * 0.5 - y * unit
+    extent = size * unit
+    box3(b, 0.0, local_y, local_z, extent, extent, extent, top, left, right)
+}
+
+// Convert a VoxelProp.qml drawIsoBox local box into native piece coordinates.
+iso_box(b: *Batch, u: float, v: float, w: float, du: float, dv: float, dw: float,
+    top: int, left: int, right: int) {
+    box3(b, (u + du * 0.5) * 0.5, w * 0.5, (v + dv * 0.5) * 0.5,
+        du * 0.5, dw * 0.5, dv * 0.5, top, left, right)
+}
+
+foliage(b: *Batch, kind: int, x: float, y: float, z: float, width: float, height: float, length: float,
+    palette: int = 0) {
+    top = 0x4ade80
+    left = 0x22c55e
+    right = 0x15803d
+    if kind == 23 {
+        top = 0xfbcfe8; left = 0xf472b6; right = 0xdb2777
+        if palette == 1 { top = 0xfce7f3; left = 0xf9a8d4; right = 0xe11d48 }
+        if palette == 2 { top = 0xffffff; left = 0xfce7f3; right = 0xf9a8d4 }
+    } else if kind == 25 {
+        top = 0xfef08a; left = 0xf97316; right = 0xea580c
+        if palette == 1 { top = 0xf97316; left = 0xef4444; right = 0xb91c1c }
+        if palette == 2 { top = 0xfef08a; left = 0xf97316; right = 0xca8a04 }
+        if palette == 3 { top = 0xf97316; left = 0xef4444; right = 0xb91c1c }
+    } else if kind == 26 {
+        top = 0x10b981; left = 0x059669; right = 0x047857
+        if palette == 1 { top = 0xffffff; left = 0xe0f2fe; right = 0xbae6fd }
+    } else if kind == 27 {
+        top = 0xbef264; left = 0x84cc16; right = 0x4d7c0f
+        if palette == 1 { top = 0x84cc16; left = 0x65a30d; right = 0x4d7c0f }
+        if palette == 2 { top = 0xa3e635; left = 0x84cc16; right = 0x65a30d }
+    }
+    box3(b, x, y, z, width, height, length, top, left, right)
+}
+
+// Convert one VoxelTree.qml drawCube into the three camera-facing Canvas
+// polygons in the source's face and cube paint order.
+tree_cube(b: *Batch, x: float, y: float, sw: float, sh: float,
+    top: int, left: int, right: int) {
+    if b.probe || b.measure || b.mesh == null {
+        world_x = (y + x * 0.5) * 0.5
+        world_z = (y - x * 0.5) * 0.5
+        box3(b, world_x, 0.0, world_z, sw * 0.5, sh * 0.5, sw * 0.5,
+            top, left, right)
+        return
+    }
+    b.tree_layer += 0.35
+    g_mesh_depth_bias = b.depth_bias + b.tree_layer
+    a = tree_canvas_point(b, x, y - sh - sw * 0.5)
+    c = tree_canvas_point(b, x + sw, y - sh)
+    d = tree_canvas_point(b, x, y - sh + sw * 0.5)
+    e = tree_canvas_point(b, x - sw, y - sh)
+    f = tree_canvas_point(b, x, y + sw * 0.5)
+    g = tree_canvas_point(b, x - sw, y)
+    h = tree_canvas_point(b, x + sw, y - sh)
+    i = tree_canvas_point(b, x + sw, y)
+    tree_canvas_face(b, a, c, d, e, top)
+    tree_canvas_face(b, e, d, f, g, left)
+    tree_canvas_face(b, d, h, i, f, right)
+    g_mesh_depth_bias = b.depth_bias
+}
+
+tree_canvas_point(b: *Batch, x: float, y: float) -> Vec3 {
+    return screen_sway(b, billboard_point(b, x * 0.5, y * 0.5, 0.0))
+}
+
+tree_canvas_face(b: *Batch, a: Vec3, c: Vec3, d: Vec3, e: Vec3, ink: int) {
+    quad(b.mesh, a, c, d, e, rgb(ink))
+    if b.outline {
+        centre = triple((a.x + c.x + d.x + e.x) * 0.25,
+            (a.y + c.y + d.y + e.y) * 0.25,
+            (a.z + c.z + d.z + e.z) * 0.25)
+        cu = centre.x - centre.z
+        cv = (centre.x + centre.z) * 0.5 - centre.y * LEVEL
+        nearest = 1e9
+        points = [a, c, d, e]
+        for (edge = 0; edge < 4; edge++) {
+            p = points[edge]
+            q = points[(edge + 1) % 4]
+            mid_x = (p.x + q.x) * 0.5
+            mid_y = (p.y + q.y) * 0.5
+            mid_z = (p.z + q.z) * 0.5
+            dx = cu - (mid_x - mid_z)
+            dy = cv - ((mid_x + mid_z) * 0.5 - mid_y * LEVEL)
+            distance = math.sqrt(dx * dx + dy * dy)
+            if distance < nearest { nearest = distance }
+        }
+        stroke_width = 1.0
+        if nearest > 0.000001 && b.zoom > 0.0 {
+            stroke_width = math.min_float(1.0, 0.4 / (b.zoom * nearest))
+        }
+        stroke = mix_colour(rgb(ink), rgb(0x000000), 0.22)
+        outline_face(b.mesh, a, c, d, e, stroke, stroke_width)
+    }
+}
+
+// Surface markings are quads so a painted texture adds no raised geometry
+// and never changes which face a player hits.
+point(b: *Batch, x: float, y: float, z: float) -> Vec3 {
+    u = x
+    v = z
+    if b.facing == 1 { u = -z; v = x }
+    if b.facing == 2 { u = -x; v = -z }
+    if b.facing == 3 { u = z; v = -x }
+    return triple(b.origin.x + u * b.size, b.origin.y + y * b.size, b.origin.z + v * b.size)
+}
+
+block_ink(_b: *Batch, ink: int) -> Vec3 {
+    return rgb(ink)
+}
+
+top_ink(b: *Batch, x: float, z: float, w: float, l: float, ink: int, y: float = 1.003) {
+    x0 = x - w * 0.5
+    x1 = x + w * 0.5
+    z0 = z - l * 0.5
+    z1 = z + l * 0.5
+    quad(b.mesh, point(b, x0, y, z0), point(b, x1, y, z0), point(b, x1, y, z1), point(b, x0, y, z1), block_ink(b, ink))
+}
+
+water_top_point(b: *Batch, u: float, v: float) -> Vec3 {
+    // QML water markings are expressed in the projected top-face diamond:
+    // U spans [-1,1], V spans [-0.5,0.5]. Convert back to local x/z.
+    return point(b, 0.5 + v + u * 0.5, 1.006, 0.5 + v - u * 0.5)
+}
+
+water_top_quad(b: *Batch, u0: float, v0: float, u1: float, v1: float,
+    u2: float, v2: float, u3: float, v3: float, ink: int) {
+    quad(b.mesh, water_top_point(b, u0, v0), water_top_point(b, u1, v1),
+        water_top_point(b, u2, v2), water_top_point(b, u3, v3), block_ink(b, ink))
+}
+
+water_top_sparkle(b: *Batch, u: float, v: float, size: float, ink: int) {
+    half_height = size * 0.5
+    water_top_quad(b, u, v - half_height, u + size * 0.5, v,
+        u, v + half_height, u - size * 0.5, v, ink)
+}
+
+front_mark(b: *Batch, x: float, y: float, z: float, width: float, height: float, ink: int) {
+    if b.mesh == null { return }
+    x0 = x - width * 0.5
+    x1 = x + width * 0.5
+    y0 = y - height * 0.5
+    y1 = y + height * 0.5
+    if b.animal_sprite {
+        depth = b.animal_layer
+        b.animal_layer += 0.003
+        quad(b.mesh,
+            animal_sprite_point(b, x0, y1, z, depth),
+            animal_sprite_point(b, x1, y1, z, depth),
+            animal_sprite_point(b, x1, y0, z, depth),
+            animal_sprite_point(b, x0, y0, z, depth),
+            rgb(ink))
+        return
+    }
+    // Keep tiny face details just in front of the rotated +z surface. A flat
+    // mark avoids burying the eye or nose wholly inside the head cube.
+    face = z + 0.01
+    quad(b.mesh, point(b, x0, y1, face), point(b, x1, y1, face),
+        point(b, x1, y0, face), point(b, x0, y0, face), block_ink(b, ink))
+}
+
+block_outline(b: *Batch, kind: int) {
+    top = 0x22c55e
+    left = 0x64748b
+    right = 0x475569
+    if kind == 0 { left = 0x78350f; right = 0x451a03 }
+    if kind == 2 { top = 0xd97706; left = 0x92400e; right = 0x78350f }
+    if kind == 3 { top = 0xef4444; left = 0xb91c1c; right = 0x991b1b }
+    if kind == 4 { top = 0xfef08a; left = 0xfacc15; right = 0xca8a04 }
+    if kind == 5 { top = adjust_color(b.accent, 0.40); left = b.accent; right = adjust_color(b.accent, -0.30) }
+    if kind == 6 { top = 0x312e81; left = 0x1e1b4b; right = 0x0f172a }
+    if kind == 7 { top = 0xf97316; left = 0xea580c; right = 0xc2410c }
+    if kind == 8 { top = 0x0284c7; left = 0x0369a1; right = 0x075985 }
+    if kind == 9 { top = 0xf59e0b; left = 0xb45309; right = 0x78350f }
+    top_colour = block_ink(b, top)
+    left_colour = block_ink(b, left)
+    right_colour = block_ink(b, right)
+    o = b.origin
+    s = b.size
+    lo_x = o.x
+    hi_x = o.x + s
+    lo_z = o.z
+    hi_z = o.z + s
+    lo_y = o.y
+    hi_y = o.y + s
+    top_nw = triple(lo_x, hi_y, lo_z)
+    top_ne = triple(hi_x, hi_y, lo_z)
+    top_se = triple(hi_x, hi_y, hi_z)
+    top_sw = triple(lo_x, hi_y, hi_z)
+    bottom_ne = triple(hi_x, lo_y, lo_z)
+    bottom_se = triple(hi_x, lo_y, hi_z)
+    bottom_sw = triple(lo_x, lo_y, hi_z)
+    // QML draws a centered 0.8 px stroke. The outer half is covered by
+    // supersampled face edges; put the inner 0.4 px into the mesh. The
+    // inradius of the isometric face is about 0.4472 * block size world units,
+    // so the strip narrows with both camera zoom and resize scale to keep the
+    // same screen width as QML's fixed-width Canvas stroke.
+    stroke_fraction = if b.zoom > 0.0 && b.size > 0.0 {
+        math.min_float(1.0, 0.4 / (b.zoom * b.size * 0.4472135955))
+    } else { 0.045 }
+    if (b.block_faces & 1) != 0 { outline_face(b.mesh, top_nw, top_ne, top_se, top_sw, top_colour, stroke_fraction) }
+    if (b.block_faces & 2) != 0 { outline_face(b.mesh, top_ne, bottom_ne, bottom_se, top_se, right_colour, stroke_fraction) }
+    if (b.block_faces & 4) != 0 { outline_face(b.mesh, top_sw, top_se, bottom_se, bottom_sw, left_colour, stroke_fraction) }
+}
+
+// Camera facing walls. The brick bond and water caustics wrap the same
+// material around both exposed sides, independent of the plank orientation.
+wall_ink(b: *Batch, side: int, x0: float, x1: float, y0: float, y1: float, ink: int) {
+    if (b.block_faces & side) == 0 { return }
+    a = b.origin
+    s = b.size
+    if side == 2 {
+        u = a.x + s * 0.501
+        quad(b.mesh, triple(u, a.y + y1 * s, a.z + x0 * s), triple(u, a.y + y0 * s, a.z + x0 * s),
+            triple(u, a.y + y0 * s, a.z + x1 * s), triple(u, a.y + y1 * s, a.z + x1 * s), block_ink(b, ink))
+    } else {
+        u = a.z + s * 0.501
+        quad(b.mesh, triple(a.x + x0 * s, a.y + y1 * s, u), triple(a.x + x1 * s, a.y + y1 * s, u),
+            triple(a.x + x1 * s, a.y + y0 * s, u), triple(a.x + x0 * s, a.y + y0 * s, u), block_ink(b, ink))
+    }
+}
+
+tree_ring(b: *Batch, radius: float, ink: int, stroke: float) {
+    y = 1.003
+    for (i = 0; i < 32; i++) {
+        a = i * 2.0 * PI / 32.0
+        c = (i + 1) * 2.0 * PI / 32.0
+        inner = radius - stroke
+        quad(b.mesh, point(b, math.cos(a) * inner, y, math.sin(a) * inner),
+            point(b, math.cos(a) * radius, y, math.sin(a) * radius),
+            point(b, math.cos(c) * radius, y, math.sin(c) * radius),
+            point(b, math.cos(c) * inner, y, math.sin(c) * inner), block_ink(b, ink))
+    }
+}
+
+top_disc(b: *Batch, radius: float, ink: int) {
+    y = 1.003
+    centre = point(b, 0.0, y, 0.0)
+    for (i = 0; i < 32; i++) {
+        a = i * 2.0 * PI / 32.0
+        c = (i + 1) * 2.0 * PI / 32.0
+        quad(b.mesh, centre,
+            point(b, math.cos(a) * radius, y, math.sin(a) * radius),
+            point(b, math.cos(c) * radius, y, math.sin(c) * radius),
+            centre, block_ink(b, ink))
+    }
+}
+
+block(b: *Batch, kind: int) {
+    faces = b.block_faces
+    if kind == 0 {
+        box(b, 0.0, 0.0, 0.0, 1.0, 0.72, 1.0, 0x78350f, faces & 6,
+            1.0, 0x78350f, 0x451a03)
+        box3(b, 0.0, 0.72, 0.0, 1.0, 0.28, 1.0,
+            0x22c55e, 0x16a34a, 0x15803d)
+    } else if kind == 1 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0x94a3b8, 0x64748b, 0x475569)
+    } else if kind == 2 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0xd97706, 0x92400e, 0x78350f)
+    } else if kind == 3 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0xef4444, 0xb91c1c, 0x991b1b)
+    } else if kind == 4 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0xfef08a, 0xfacc15, 0xca8a04)
+    } else if kind == 5 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            adjust_color(b.accent, 0.40), b.accent, adjust_color(b.accent, -0.30))
+    } else if kind == 6 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0x312e81, 0x1e1b4b, 0x0f172a)
+    } else if kind == 7 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0xf97316, 0xea580c, 0xc2410c)
+    } else if kind == 8 {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0x0284c7, 0x0369a1, 0x075985)
+    } else {
+        box3(b, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+            0xf59e0b, 0xb45309, 0x78350f)
+    }
+    if b.mesh == null { return }
+    a = b.origin
+    clip = b.clip
+    u = a.x - a.z
+    y = (a.x + a.z) * 0.5 - a.y * LEVEL
+    if clip.valid && (u + b.size < clip.left || u - b.size > clip.right ||
+        y + b.size * 0.5 < clip.top || y - b.size * 1.51 > clip.bottom) { return }
+    block_outline(b, kind)
+    if kind == 8 {
+        wall_ink(b, 2, -0.12, -0.03, 0.0, 1.0, 0x206da4)
+        wall_ink(b, 4, 0.11, 0.20, 0.0, 1.0, 0x25709d)
+    }
+    if (faces & 1) == 0 { return }
+    if kind == 2 {
+        // An equal x/z circle projects to an ellipse with a 2:1 screen
+        // aspect ratio. Convert QML's s*0.65, s*0.35, and s*0.12 radii
+        // through sqrt(2), and keep its one-pixel ring stroke at this scale.
+        tree_ring(b, 0.65 / math.sqrt(2.0), 0xb25d0a, 1.0 / 28.8)
+        tree_ring(b, 0.35 / math.sqrt(2.0), 0xb25d0a, 1.0 / 28.8)
+        top_disc(b, 0.12 / math.sqrt(2.0), 0xa4530b)
+    } else if kind == 9 {
+        mortar = 0xa66307
+        top_ink(b, 0.15, -0.15, 0.70, 0.025, mortar)
+        top_ink(b, -0.15, 0.15, 0.70, 0.025, mortar)
+        top_ink(b, -0.20, -0.25, 0.12, 0.025, mortar)
+    } else if kind == 8 {
+        // VoxelBlock.qml's waterPhase is fixed at zero. Preblend its two
+        // translucent wave bands and three white glints over the base blue.
+        water_top_quad(b, -1.0, 0.0, 0.0, -0.5, 0.3, -0.35, -0.7, 0.15, 0x1598d8)
+        water_top_quad(b, -0.3, 0.35, 0.7, -0.15, 1.0, 0.0, 0.0, 0.5, 0x249ad6)
+        water_top_sparkle(b, -0.25, -0.075, 0.12, 0x5bafdb)
+        water_top_sparkle(b, 0.30, 0.05, 0.10, 0xc2e1f2)
+        water_top_sparkle(b, 0.05, -0.20, 0.08, 0x0485c8)
+    }
+}
+
+tree(b: *Batch, kind: int, t: float, drift: bool, rustle: float) {
+    b.tree_layer = 0.0
+    b.stroke_width_px = 0.8
+    b.screen_angle = 0.0
+    b.screen_pivot = b.origin
+    b.outline = true
+    b.outline_brightness = 0.78
+    leaf = 0x77aa5a
+    shade = 0x548c45
+    trunk_top = 0xa16207
+    trunk_left = 0x78350f
+    trunk_right = 0x451a03
+    if kind == 23 { leaf = 0xf6b5ca; shade = 0xd57c9e }
+    if kind == 25 { leaf = 0xe4a450; shade = 0xbb7049 }
+    if kind == 26 { leaf = 0x56886e; shade = 0x3b655b }
+    if kind == 25 { trunk_top = 0x9a3412; trunk_left = 0x7c2d12; trunk_right = 0x431407 }
+    if kind == 26 { trunk_top = 0x713f12; trunk_left = 0x582f0e; trunk_right = 0x3b1e08 }
+    if kind == 27 {
+        leaf = 0xe3d99a; shade = 0xaeaf64
+        trunk_top = 0xf8fafc; trunk_left = 0xe2e8f0; trunk_right = 0xcbd5e1
+    }
+    period = 7.2
+    if kind == 23 { period = 6.4 }
+    if kind == 24 { period = 8.4 }
+    if kind == 26 { period = 4.8 }
+    // QML freezes the last sway angle when High is paused. Per-piece
+    // animation_time stops advancing outside High, so this keeps that pose.
+    b.screen_angle = math.sin(t * 2.0 * PI / period) * 1.4 * PI / 180.0
+    lean = 0.0
+    trunk_width = 0.62
+    trunk_height = 0.65
+    moss_top = 0x4ade80
+    moss_left = 0x22c55e
+    moss_right = 0x16a34a
+    if kind == 25 {
+        moss_top = 0xeab308; moss_left = 0xca8a04; moss_right = 0xa16207
+    }
+    if kind == 26 {
+        moss_top = 0x10b981; moss_left = 0x059669; moss_right = 0x047857
+    }
+    if kind == 27 {
+        moss_top = 0xa3e635; moss_left = 0x84cc16; moss_right = 0x65a30d
+    }
+    // The QML paints a flat #0f172a diamond at 22% alpha on the same canvas
+    // as the tree. Keep its screen-space bounds exact, rotate it with the
+    // tree canvas, and use the alpha blend pass rather than a thick box.
+    tree_shadow(b)
+    // The QML tree grounds each canopy with flared root runners and small
+    // ground details tied to its season/species.
+    if kind == 27 {
+        // Paint the Birch's centre cushion before its roots, at the same
+        // canvas-space position as VoxelTree.qml. The depth bias on tree_cube
+        // preserves that painter order without moving the artwork to the
+        // viewer-facing side of the root mesh.
+        tree_cube(b, -0.08, -0.24, 0.22, 0.12,
+            0xa3e635, 0x84cc16, 0x65a30d)
+    }
+    // Back root knees and toes (QML order keeps them behind the trunk).
+    tree_cube(b, -0.28, -0.14, trunk_width * 0.56, trunk_height * 0.46,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, -0.48, -0.22, trunk_width * 0.40, trunk_height * 0.28,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, 0.28, -0.14, trunk_width * 0.56, trunk_height * 0.46,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, 0.48, -0.22, trunk_width * 0.40, trunk_height * 0.28,
+        trunk_top, trunk_left, trunk_right)
+
+    // Main trunk base and its two source-positioned Birch charcoal notches.
+    tree_cube(b, 0.0, 0.0, trunk_width, trunk_height,
+        trunk_top, trunk_left, trunk_right)
+    if kind == 27 {
+        tree_cube(b, trunk_width * 0.26, -trunk_height * 0.25,
+            trunk_width * 0.32, trunk_height * 0.18,
+            0x1e293b, 0x0f172a, 0x020617)
+        tree_cube(b, -trunk_width * 0.22, -trunk_height * 0.55,
+            trunk_width * 0.28, trunk_height * 0.16,
+            0x1e293b, 0x0f172a, 0x020617)
+    }
+
+    // Front runner knees, toes, and the centre tap root.
+    tree_cube(b, -0.34, 0.12, trunk_width * 0.62, trunk_height * 0.52,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, -0.56, 0.20, trunk_width * 0.44, trunk_height * 0.30,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, 0.34, 0.12, trunk_width * 0.62, trunk_height * 0.52,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, 0.56, 0.20, trunk_width * 0.44, trunk_height * 0.30,
+        trunk_top, trunk_left, trunk_right)
+    tree_cube(b, 0.0, 0.18, trunk_width * 0.52, trunk_height * 0.36,
+        trunk_top, trunk_left, trunk_right)
+
+    b.outline = false
+    tree_cube(b, -0.22, 0.08, 0.20, 0.14, moss_top, moss_left, moss_right)
+    tree_cube(b, 0.24, 0.10, 0.20, 0.14, moss_top, moss_left, moss_right)
+    if kind == 26 {
+        tree_cube(b, -0.32, 0.08 - trunk_height * 0.48, 0.22, 0.08,
+            0xffffff, 0xe0f2fe, 0xbae6fd)
+        tree_cube(b, 0.32, 0.08 - trunk_height * 0.48, 0.22, 0.08,
+            0xffffff, 0xe0f2fe, 0xbae6fd)
+    }
+    b.outline = true
+
+    // Tapered middle and upper trunk sections.
+    trunk_y2 = -trunk_height
+    tree_cube(b, 0.0, trunk_y2, trunk_width * 0.88, trunk_height,
+        trunk_top, trunk_left, trunk_right)
+    if kind == 27 {
+        tree_cube(b, -trunk_width * 0.22, trunk_y2 - trunk_height * 0.30,
+            trunk_width * 0.34, trunk_height * 0.18,
+            0x1e293b, 0x0f172a, 0x020617)
+        tree_cube(b, trunk_width * 0.20, trunk_y2 - trunk_height * 0.65,
+            trunk_width * 0.28, trunk_height * 0.16,
+            0x1e293b, 0x0f172a, 0x020617)
+    }
+    trunk_y3 = trunk_y2 - trunk_height
+    tree_cube(b, 0.0, trunk_y3, trunk_width * 0.78, trunk_height,
+        trunk_top, trunk_left, trunk_right)
+    b.outline = false
+    if kind == 27 {
+        // Birch's source ground carpet uses #84cc16; the central cushion uses
+        // the brighter root-collar #a3e635 palette.
+        box3(b, -0.34, 0.012, 0.20, 0.25, 0.022, 0.18,
+            0x84cc16, 0x65a30d, 0x4d7c0f)
+        box3(b, 0.35, 0.012, -0.16, 0.22, 0.022, 0.20,
+            0x84cc16, 0x65a30d, 0x4d7c0f)
+    } else {
+        box3(b, -0.34, 0.012, 0.20, 0.25, 0.022, 0.18,
+            moss_top, moss_left, moss_right)
+        box3(b, 0.35, 0.012, -0.16, 0.22, 0.022, 0.20,
+            moss_top, moss_left, moss_right)
+    }
+    b.outline = true
+    if kind == 23 {
+        // VoxelTree.qml scatters six blossoms across the ground plane, each
+        // with the source's three alternating pink inks. Screen offsets are
+        // unprojected onto the ground plane; each mark is an unoutlined box.
+        b.outline = false
+        box3(b, -0.11, 0.0, 0.19, 0.11, 0.05, 0.11,
+            0xfbcfe8, 0xf472b6, 0xdb2777)
+        box3(b, 0.10, 0.0, -0.18, 0.12, 0.05, 0.12,
+            0xf472b6, 0xdb2777, 0xfbcfe8)
+        box3(b, 0.0675, 0.0, 0.1925, 0.10, 0.04, 0.10,
+            0xfda4af, 0xfbcfe8, 0xf472b6)
+        box3(b, 0.21, 0.0, 0.03, 0.11, 0.05, 0.11,
+            0xfbcfe8, 0xf472b6, 0xdb2777)
+        box3(b, -0.145, 0.0, -0.115, 0.09, 0.04, 0.09,
+            0xf472b6, 0xdb2777, 0xfbcfe8)
+        box3(b, 0.215, 0.0, -0.095, 0.10, 0.04, 0.10,
+            0xfda4af, 0xfbcfe8, 0xf472b6)
+        box3(b, -0.16, 0.0, 0.06, 0.13, 0.07, 0.13,
+            0x4ade80, 0x22c55e, 0x16a34a)
+        b.outline = true
+    } else if kind == 24 {
+        // Two tiny woodland mushrooms and a fallen acorn at the roots.
+        box(b, -0.56, 0.02, 0.22, 0.045, 0.12, 0.045, 0xf8fafc)
+        box(b, -0.56, 0.14, 0.22, 0.16, 0.07, 0.15, 0xef4444)
+        box(b, -0.40, 0.02, 0.31, 0.035, 0.09, 0.035, 0xf8fafc)
+        box(b, -0.40, 0.11, 0.31, 0.12, 0.05, 0.12, 0xf87171)
+        box(b, 0.46, 0.015, 0.28, 0.09, 0.07, 0.14, 0xd97706)
+    } else if kind == 25 {
+        for (i = 0; i < 5; i++) {
+            x = (i - 2) * 0.21
+            z = if i % 2 == 0 { -0.34 } else { 0.35 }
+            ink = if i % 2 == 0 { 0xf97316 } else { 0xef4444 }
+            box(b, x, 0.014, z, 0.15, 0.018, 0.10, ink, 1)
+        }
+    } else if kind == 26 {
+        box(b, -0.40, 0.014, 0.28, 0.24, 0.018, 0.15, 0xffffff, 1)
+        box(b, 0.39, 0.014, -0.26, 0.22, 0.018, 0.15, 0xffffff, 1)
+        box(b, 0.45, 0.018, 0.24, 0.12, 0.11, 0.12, 0x582f0e)
+    }
+    if kind == 27 {
+        for (i = 0; i < 4; i++) {
+            y = 0.19 + i * 0.19
+            box3(b, lean * y + 0.16, y, 0.24, 0.13, 0.05, 0.04,
+                0x1e293b, 0x0f172a, 0x020617)
+        }
+    }
+    sway = lean
+    tree_rustle = 0.0
+    if rustle > 0.0 {
+        elapsed = 0.34 - rustle
+        pulse = 0.0
+        if elapsed < 0.08 {
+            left = 1.0 - elapsed / 0.08
+            pulse = 1.0 - left * left
+        } else {
+            left = 1.0 - (elapsed - 0.08) / 0.26
+            pulse = math.max_float(0.0, left * left * (2.70158 * left - 1.70158))
+        }
+        rustle_sway = math.sin(pulse * 4.0 * PI) * pulse
+        tree_rustle = rustle_sway * 0.22
+        sway += rustle_sway * 0.22
+    }
+    if kind == 26 {
+        // pineSpirePhase is constant zero in VoxelTree.qml. Keep the source's
+        // tiered widths, vertical gaps, and two snow flecks; rustle bends the
+        // tiers by the same fractions as the QML drawing.
+        spire = tree_rustle
+        tier1_y = -1.56 + 0.2 + spire * 0.2
+        tree_cube(b, spire * 0.2, tier1_y,
+            1.35, 0.6, 0x10b981, 0x059669, 0x047857)
+        tree_cube(b, -1.1 + spire * 0.2, tier1_y - 0.2,
+            0.35, 0.2, 0xffffff, 0xe0f2fe, 0xbae6fd)
+        tier2_y = tier1_y - 0.65
+        tree_cube(b, spire * 0.45, tier2_y,
+            1.05, 0.6, 0x10b981, 0x059669, 0x047857)
+        tree_cube(b, 0.85 + spire * 0.45, tier2_y - 0.2,
+            0.3, 0.2, 0xffffff, 0xe0f2fe, 0xbae6fd)
+        tier3_y = tier2_y - 0.65
+        tree_cube(b, spire * 0.8, tier3_y,
+            0.75, 0.58, 0x10b981, 0x059669, 0x047857)
+        tier4_y = tier3_y - 0.62
+        tree_cube(b, spire * 1.15, tier4_y,
+            0.48, 0.55, 0x34d399, 0x10b981, 0x059669)
+        tree_cube(b, spire * 1.35, tier4_y - 0.48,
+            0.25, 0.4, 0xffffff, 0x6ee7b7, 0x34d399)
+    } else if kind == 24 {
+        // oakSway and its leaf harmonic are constant zero in VoxelTree.qml;
+        // only rustle supplies the local branch motion.
+        oak_angle = tree_rustle
+        canopy_base = -1.56 + oak_angle * 0.4
+        tree_cube(b, -0.85 + oak_angle * 0.3, canopy_base + 0.1,
+            0.75, 0.68, 0x4ade80, 0x22c55e, 0x15803d)
+        tree_cube(b, 0.85 + oak_angle * 0.3, canopy_base + 0.1,
+            0.75, 0.68, 0x4ade80, 0x22c55e, 0x15803d)
+        tree_cube(b, oak_angle * 0.5, canopy_base,
+            1.2, 0.9, 0x4ade80, 0x22c55e, 0x15803d)
+        middle_y = canopy_base - 0.88
+        tree_cube(b, -0.6 + oak_angle * 0.6, middle_y,
+            0.75, 0.72, 0x4ade80, 0x22c55e, 0x15803d)
+        tree_cube(b, 0.6 + oak_angle * 0.6, middle_y,
+            0.75, 0.72, 0x4ade80, 0x22c55e, 0x15803d)
+        tree_cube(b, oak_angle * 0.75, middle_y - 0.2,
+            1.28, 0.98, 0x4ade80, 0x22c55e, 0x15803d)
+        upper_y = middle_y - 0.95
+        tree_cube(b, oak_angle * 1.1, upper_y - 0.3,
+            0.92, 0.82, 0x4ade80, 0x22c55e, 0x15803d)
+    } else if kind == 23 {
+        // These are the source's ten VoxelTree.qml drawCube calls expressed
+        // in source canvas units. sakuraBreeze is constant zero; only the
+        // interactive rustle pulse moves this canopy locally.
+        breeze = tree_rustle
+        canopy_base = -1.56
+        lower_y = canopy_base + breeze * 0.4
+        tree_cube(b, -0.9 + breeze * 0.3, lower_y + 0.2,
+            0.72, 0.65, 0xfbcfe8, 0xf472b6, 0xdb2777)
+        tree_cube(b, 0.9 + breeze * 0.3, lower_y + 0.2,
+            0.72, 0.65, 0xfbcfe8, 0xf472b6, 0xdb2777)
+        tree_cube(b, breeze * 0.5, lower_y,
+            1.15, 0.85, 0xfce7f3, 0xf9a8d4, 0xe11d48)
+        middle_y = lower_y - 0.85
+        tree_cube(b, -0.7 + breeze * 0.6, middle_y,
+            0.78, 0.75, 0xfbcfe8, 0xf472b6, 0xdb2777)
+        tree_cube(b, 0.7 + breeze * 0.6, middle_y,
+            0.78, 0.75, 0xfce7f3, 0xf9a8d4, 0xe11d48)
+        tree_cube(b, breeze * 0.75, middle_y - 0.2,
+            1.25, 0.95, 0xfbcfe8, 0xf472b6, 0xdb2777)
+        upper_y = middle_y - 0.95
+        tree_cube(b, -0.4 + breeze * 0.9, upper_y,
+            0.68, 0.65, 0xfce7f3, 0xf9a8d4, 0xe11d48)
+        tree_cube(b, 0.4 + breeze * 0.9, upper_y,
+            0.68, 0.65, 0xfbcfe8, 0xf472b6, 0xdb2777)
+        tree_cube(b, breeze * 1.1, upper_y - 0.3,
+            0.92, 0.82, 0xfce7f3, 0xf9a8d4, 0xe11d48)
+        tree_cube(b, breeze * 1.25, upper_y - 0.92,
+            0.55, 0.55, 0xffffff, 0xfce7f3, 0xf9a8d4)
+    } else if kind == 25 {
+        // autumnGust is constant zero in the source; rustle is its only local
+        // displacement. Preserve each of the source's alternating leaf inks.
+        gust = tree_rustle
+        lower_y = -1.56 + gust * 0.3 + 0.15
+        tree_cube(b, -0.85 + gust * 0.3, lower_y,
+            0.72, 0.65, 0xfef08a, 0xf97316, 0xea580c)
+        tree_cube(b, 0.85 + gust * 0.3, lower_y,
+            0.72, 0.65, 0xf97316, 0xef4444, 0xb91c1c)
+        tree_cube(b, gust * 0.5, -1.56 + gust * 0.3,
+            1.15, 0.85, 0xfef08a, 0xf97316, 0xea580c)
+        middle_y = -1.56 + gust * 0.3 - 0.85
+        tree_cube(b, -0.65 + gust * 0.6, middle_y,
+            0.78, 0.75, 0xf97316, 0xef4444, 0xb91c1c)
+        tree_cube(b, 0.65 + gust * 0.6, middle_y,
+            0.78, 0.75, 0xfef08a, 0xf97316, 0xea580c)
+        tree_cube(b, gust * 0.75, middle_y - 0.2,
+            1.25, 0.95, 0xf97316, 0xef4444, 0xb91c1c)
+        upper_y = middle_y - 0.95
+        tree_cube(b, -0.35 + gust * 0.9, upper_y,
+            0.65, 0.65, 0xfef08a, 0xf97316, 0xea580c)
+        tree_cube(b, 0.35 + gust * 0.9, upper_y,
+            0.65, 0.65, 0xf97316, 0xef4444, 0xb91c1c)
+        tree_cube(b, gust * 1.1, upper_y - 0.3,
+            0.88, 0.8, 0xfef08a, 0xf97316, 0xea580c)
+    } else if kind == 27 {
+        // birchShimmer is constant zero. shimmer1 is the rustle pulse and
+        // shimmer2 remains zero, matching the source's separate side motion.
+        shimmer = tree_rustle
+        tree_cube(b, -0.7 + shimmer, -1.56,
+            0.68, 0.65, 0xbef264, 0x84cc16, 0x4d7c0f)
+        tree_cube(b, 0.7, -1.56,
+            0.68, 0.65, 0xbef264, 0x84cc16, 0x4d7c0f)
+        tree_cube(b, shimmer * 0.5, -1.66,
+            1.1, 0.85, 0xbef264, 0x84cc16, 0x4d7c0f)
+        middle_y = -2.41
+        tree_cube(b, -0.5, middle_y,
+            0.72, 0.7, 0xbef264, 0x84cc16, 0x4d7c0f)
+        tree_cube(b, 0.5 + shimmer, middle_y,
+            0.72, 0.7, 0xbef264, 0x84cc16, 0x4d7c0f)
+        tree_cube(b, 0.0, middle_y - 0.2,
+            1.15, 0.95, 0xbef264, 0x84cc16, 0x4d7c0f)
+        upper_y = middle_y - 0.95
+        tree_cube(b, shimmer * 0.8, upper_y - 0.3,
+            0.85, 0.78, 0xbef264, 0x84cc16, 0x4d7c0f)
+    } else {
+        box(b, sway, 1.03, 0.0, 0.79, 0.46, 0.74, shade)
+        box(b, -0.30 + sway, 0.94, 0.05, 0.50, 0.34, 0.49, leaf)
+        box(b, 0.30 + sway, 1.13, -0.05, 0.47, 0.41, 0.51, leaf)
+        box(b, -0.10 + sway, 1.41, 0.06, 0.61, 0.30, 0.59, leaf)
+        box(b, 0.04 + sway, 1.12, 0.32, 0.53, 0.32, 0.42, leaf)
+    }
+    if drift && b.mesh != null {
+        b.outline = false
+        b.screen_angle = 0.0 // the source draws particles on a separate unrotated canvas
+        // QML declares the particle canvas after the cube canvas, so leaves
+        // and pollen overlay every cube in their own tree card.
+        g_mesh_depth_bias = b.depth_bias + 13.0
+        tree_particles(b, kind, t)
+        g_mesh_depth_bias = b.depth_bias
+    }
+    b.screen_angle = 0.0
+    b.outline = false
+}
+
+tree_shadow(b: *Batch) {
+    if b.glows == null { b.glows = geometry.mesh_create() }
+    depth = 0.01
+    top = screen_sway(b, billboard_point(b, 0.0, -0.42, depth))
+    right = screen_sway(b, billboard_point(b, 1.0, 0.0, depth))
+    bottom = screen_sway(b, billboard_point(b, 0.0, 0.42, depth))
+    left = screen_sway(b, billboard_point(b, -1.0, 0.0, depth))
+    quad(b.glows, top, right, bottom, left, rgb(0x0f172a), 0.22)
+}
+
+// Flat particles face the fixed QML Canvas camera rather than forming cubes.
+billboard_point(b: *Batch, u: float, v: float, depth: float) -> Vec3 {
+    sum = (depth + v) * (2.0 / 3.0)
+    y = (depth - 2.0 * v) / 3.0
+    x = (sum + u) * 0.5
+    z = (sum - u) * 0.5
+    return triple(b.origin.x + x * b.size, b.origin.y + y * b.size,
+        b.origin.z + z * b.size)
+}
+
+particle_triangle(b: *Batch, a: Vec3, c: Vec3, d: Vec3, ink: int, opacity: float) {
+    if b.effects == null { b.effects = geometry.mesh_create() }
+    colour = rgb(ink)
+    first = vertex(b.effects, a, colour, opacity)
+    second = vertex(b.effects, c, colour, opacity)
+    third = vertex(b.effects, d, colour, opacity)
+    if first < 0 || second < 0 || third < 0 { return }
+    _ = geometry.mesh_push_index(b.effects, first)
+    _ = geometry.mesh_push_index(b.effects, second)
+    _ = geometry.mesh_push_index(b.effects, third)
+}
+
+particle_diamond(b: *Batch, u: float, v: float, half_width: float,
+    top: float, bottom: float, angle: float, squash: float, ink: int, opacity: float) {
+    cosine = math.cos(angle)
+    sine = math.sin(angle)
+    // Canvas transform order is R*S: squash local X, then rotate the petal.
+    x0 = -half_width * squash
+    y0 = 0.0
+    x1 = 0.0
+    y1 = -top
+    x2 = half_width * squash
+    y2 = 0.0
+    x3 = 0.0
+    y3 = bottom
+    a = billboard_point(b, u + x0 * cosine - y0 * sine,
+        v + x0 * sine + y0 * cosine, 2.8)
+    c = billboard_point(b, u + x1 * cosine - y1 * sine,
+        v + x1 * sine + y1 * cosine, 2.8)
+    d = billboard_point(b, u + x2 * cosine - y2 * sine,
+        v + x2 * sine + y2 * cosine, 2.8)
+    e = billboard_point(b, u + x3 * cosine - y3 * sine,
+        v + x3 * sine + y3 * cosine, 2.8)
+    particle_triangle(b, a, c, d, ink, opacity)
+    particle_triangle(b, a, d, e, ink, opacity)
+}
+
+particle_circle(b: *Batch, u: float, v: float, radius: float, ink: int, opacity: float) {
+    // The CPU triangle rasterizer has no antialiasing. Keep subpixel QML
+    // circles large enough to cover a half pixel at the active view scale.
+    if b.zoom > 0.0 && b.size > 0.0 {
+        radius = math.max_float(radius, 0.5 / (b.zoom * b.size))
+    }
+    centre = billboard_point(b, u, v, 2.8)
+    previous = billboard_point(b, u + radius, v, 2.8)
+    for (i = 1; i <= 12; i++) {
+        angle = i * 2.0 * PI / 12.0
+        next = billboard_point(b, u + math.cos(angle) * radius,
+            v + math.sin(angle) * radius, 2.8)
+        particle_triangle(b, centre, previous, next, ink, opacity)
+        previous = next
+    }
+}
+
+tree_particles(b: *Batch, kind: int, t: float) {
+    if kind == 24 {
+        // QML oak emits one acorn: grow, fall, bounce, then fade at the roots.
+        cycle = t / 2.6
+        f = cycle - math.floor(cycle)
+        opacity = 1.0
+        size = 1.0
+        x = -0.225
+        // QML places the acorn 1.45 voxel units above the ground anchor.
+        // The isometric tree mesh uses two source voxel units per world unit.
+        y = 0.725
+        if f < 0.15 {
+            grow = f / 0.15
+            opacity = grow
+            size = 0.2 + 0.8 * grow
+        } else if f < 0.75 {
+            fall = (f - 0.15) / 0.60
+            eased = fall * fall
+            x = -0.225 + math.sin(fall * PI) * 0.10
+            y = 0.725 * (1.0 - eased)
+        } else if f < 0.88 {
+            bounce = (f - 0.75) / 0.13
+            x = -0.175 + bounce * 0.04
+            y = math.sin(bounce * PI) * 0.11
+        } else {
+            fade = (f - 0.88) / 0.12
+            x = -0.135
+            opacity = 1.0 - fade
+            size = 1.0 - fade * 0.25
+        }
+        acorn = 0.08 * size
+        cap_h = acorn * 0.6
+        body_h = acorn * 0.8
+        cap_center_y = y + acorn * 0.5
+        box(b, x, cap_center_y - cap_h * 0.5, 0.14,
+            acorn * 1.2, cap_h, acorn * 1.2, 0x78350f, 7, opacity,
+            0x451a03, 0x291002)
+        box(b, x, y - body_h * 0.5, 0.14,
+            acorn, body_h, acorn, 0xd97706, 7, opacity,
+            0xb45309, 0x92400e)
+        return
+    }
+
+    xo = [-0.9, 0.7, -0.3, 1.2, -1.3, 0.3, -0.6, 1.0, -1.1, 0.5, -0.2, 0.9]
+    yo = [0.05, 0.18, 0.36, 0.52, 0.68, 0.84, 0.12, 0.32, 0.58, 0.74, 0.90, 0.44]
+    speed = [1, 2, 1, 2, 1, 2, 1, 1, 2, 1, 2, 1]
+    amp = [1.2, 1.4, 1.0, 1.5, 1.3, 1.6, 1.1, 1.3, 1.4, 1.2, 1.3, 1.5]
+    freq = [4, 4, 6, 4, 4, 6, 4, 6, 4, 4, 4, 4]
+    particle_size = [1.1, 0.9, 1.2, 0.8, 1.0, 1.1, 0.9, 1.2, 0.8, 1.0, 1.0, 0.9]
+    colour = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]
+    autumn = [0xfef08a, 0xf97316, 0xef4444, 0xca8a04, 0xdc2626]
+    period = 3.4
+    if kind == 25 { period = 2.8 }
+    if kind == 26 { period = 3.2 }
+    if kind == 27 { period = 3.8 }
+    for (i = 0; i < 12; i++) {
+        f = t * speed[i] / period + yo[i]
+        f -= math.floor(f)
+        opacity = math.clamp_float(f / 0.12, 0.0, 1.0) * math.clamp_float((1.0 - f) / 0.12, 0.0, 1.0)
+        x = (xo[i] * 1.2 + math.sin(f * PI * freq[i] + xo[i]) * 0.45 * amp[i]) * 0.5
+        // The QML particle canvas spans 4.3 source voxel units for Sakura;
+        // the rendered tree maps two source units to one world unit.
+        y = 1.85 - f * 2.15
+        ink = 0xfbcfe8
+        if colour[i] == 1 { ink = 0xf472b6 }
+        if colour[i] == 2 { ink = 0xfda4af }
+        if kind == 25 {
+            x = (xo[i] * 1.1 + math.sin(f * PI * 4.0 + xo[i]) * 0.5 * amp[i]) * 0.5
+            ink = autumn[colour[i] % autumn.len]
+            y = 1.75 - f * 2.05
+        } else if kind == 26 {
+            x = (xo[i] * 1.1 + math.sin(f * PI * 4.0 + xo[i]) * 0.35) * 0.5
+            y = 1.90 - f * 2.15
+            ink = if i % 3 == 0 { 0xffffff } else { 0xe0f2fe }
+        } else if kind == 27 {
+            x = (xo[i] * 1.3 + math.sin(f * PI * 4.0 + xo[i]) * 0.35) * 0.5
+            y = -0.15 + f * 1.75
+            ink = if i % 2 == 0 { 0xfef08a } else { 0xd9f99d }
+        }
+        if kind == 23 {
+            size = 0.14 * particle_size[i]
+            angle = f * PI * 4.0 + xo[i]
+            particle_diamond(b, x, y, size * 1.2 * 0.5, size * 0.5,
+                size * 0.45, angle, math.cos(angle), ink, opacity)
+        } else if kind == 25 {
+            size = 0.15 * particle_size[i]
+            angle = f * PI * 6.0 + xo[i]
+            squash = math.cos(f * PI * 4.0)
+            particle_diamond(b, x, y, size * 1.1 * 0.5,
+                size * 1.1 * 0.5, size * 0.8 * 0.5, angle, squash, ink, opacity)
+        } else if kind == 26 {
+            size = 0.08 * particle_size[i]
+            particle_diamond(b, x, y, size * 0.5, size * 0.5,
+                size * 0.5, f * PI * 4.0, 1.0, ink, opacity)
+        } else if kind == 27 {
+            size = 0.07 * particle_size[i]
+            particle_circle(b, x, y, size * 0.5, ink,
+                math.min_float(0.9, opacity))
+        }
+    }
+}
+
+animal(b: *Batch, kind: int, stride: float, peck: float, sitting: bool,
+    walking: bool, source_grid: float) {
+    b.animal_sprite = true
+    b.stroke_width_px = 0.8
+    b.animal_layer = 0.45
+    stride_sin = math.sin(stride)
+    if kind == 10 {
+        // Transfer the chicken's Canvas drawCube centers, sizes, colors and
+        // layering from VoxelAnimal.qml. Its idle bob reads idlePhase, but
+        // QML never advances that property, so the source idle pose is static.
+        source_scale = source_grid / 28.8
+        source_s = math.round(5.0 * source_scale) * 2.2
+        unit = source_s / source_grid
+        // Match the other animal branches: normalize QML's `s` to one
+        // source unit before applying its species-specific body scale.
+        cs = 0.85
+        f = if b.facing == 1 { -1.0 } else { 1.0 }
+        leg_swing = if walking { stride_sin * cs * 0.45 } else { 0.0 }
+        bob_y = if walking { math.abs_float(stride_sin) * cs * 0.22 } else { 0.0 }
+        flap = if walking { math.sin(stride * 1.5) * cs * 0.20 } else { 0.0 }
+        head_dip = peck * cs * 0.75
+        head_reach = peck * cs * 0.4 * f
+        animal_canvas_cube(b, -cs * 0.45 * f, leg_swing, cs * 0.35, unit,
+            0xf59e0b, 0xd97706, 0xb45309)
+        animal_canvas_cube(b, cs * 0.45 * f, -leg_swing, cs * 0.35, unit,
+            0xf59e0b, 0xd97706, 0xb45309)
+        animal_canvas_cube(b, 0.0, -cs * 0.85 - bob_y, cs * 1.15, unit,
+            0xffffff, 0xf1f5f9, 0xe2e8f0)
+        animal_canvas_cube(b, -cs * 0.9 * f, -cs * 0.8 - bob_y - flap,
+            cs * 0.65, unit, 0xf8fafc, 0xf1f5f9, 0xcbd5e1)
+        animal_canvas_cube(b, cs * 0.9 * f, -cs * 0.8 - bob_y - flap,
+            cs * 0.65, unit, 0xf8fafc, 0xf1f5f9, 0xcbd5e1)
+        animal_canvas_cube(b, -cs * 0.8 * f, -cs * 1.35 - bob_y,
+            cs * 0.45, unit, 0xffffff, 0xf1f5f9, 0xcbd5e1)
+        hx = (cs * 0.65 + head_reach) * f
+        hy = -cs * 1.6 - bob_y + head_dip
+        animal_canvas_cube(b, hx, hy, cs * 0.85, unit,
+            0xffffff, 0xf1f5f9, 0xe2e8f0)
+        animal_canvas_cube(b, hx, hy - cs * 0.75, cs * 0.38, unit,
+            0xef4444, 0xdc2626, 0xb91c1c)
+        animal_canvas_cube(b, hx - cs * 0.25, hy - cs * 0.12, cs * 0.2, unit,
+            0x0f172a, 0x020617, 0x020617)
+        animal_canvas_cube(b, hx + cs * 0.25, hy - cs * 0.12, cs * 0.2, unit,
+            0x0f172a, 0x020617, 0x020617)
+        animal_canvas_cube(b, hx + cs * 0.6 * f, hy + cs * 0.18, cs * 0.4, unit,
+            0xf59e0b, 0xd97706, 0xb45309)
+        animal_canvas_cube(b, hx + cs * 0.48 * f, hy + cs * 0.38, cs * 0.24, unit,
+            0xef4444, 0xdc2626, 0xb91c1c)
+        b.animal_sprite = false
+        return
+    }
+    if kind == 11 {
+        // Transfer the fox's Canvas drawCube centers, sizes, and order from
+        // VoxelAnimal.qml. Coordinates are expressed in units of s, and the
+        // helper maps the QML diamond directly onto a camera-facing voxel.
+        source_scale = source_grid / 28.8
+        source_s = math.round(5.0 * source_scale) * 2.2
+        unit = source_s / source_grid
+        fs = 0.8
+        f = if b.facing == 1 { -1.0 } else { 1.0 }
+        f_bob = if walking { math.abs_float(stride_sin) * fs * 0.18 } else { 0.0 }
+        sit = if sitting { fs * 0.5 } else { 0.0 }
+        body_y = -fs * 0.7 - f_bob + sit
+        leg_swing = if walking { stride_sin * fs * 0.4 } else { 0.0 }
+        if sitting {
+            animal_canvas_cube(b, fs * 0.5 * f, 0.0, fs * 0.35, unit,
+                0x7c2d12, 0x431407, 0x431407)
+            animal_canvas_cube(b, -fs * 0.2 * f, 0.0, fs * 0.35, unit,
+                0x7c2d12, 0x431407, 0x431407)
+        } else {
+            animal_canvas_cube(b, -fs * 0.8 * f, leg_swing, fs * 0.35, unit,
+                0x7c2d12, 0x581c87, 0x431407)
+            animal_canvas_cube(b, -fs * 0.3 * f, -leg_swing, fs * 0.35, unit,
+                0x7c2d12, 0x581c87, 0x431407)
+            animal_canvas_cube(b, fs * 0.3 * f, -leg_swing, fs * 0.35, unit,
+                0x7c2d12, 0x581c87, 0x431407)
+            animal_canvas_cube(b, fs * 0.8 * f, leg_swing, fs * 0.35, unit,
+                0x7c2d12, 0x581c87, 0x431407)
+        }
+        animal_canvas_cube(b, 0.0, body_y, fs * 1.25, unit,
+            0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, fs * 0.55 * f, body_y - fs * 0.2, fs * 0.75, unit,
+            0xffffff, 0xf8fafc, 0xe2e8f0)
+        tail_x = -fs * 0.95 * f
+        tail_y = body_y - fs * 0.35
+        tail_mid_x = tail_x - fs * 0.45 * f
+        tail_mid_y = tail_y - fs * 0.35
+        animal_canvas_cube(b, tail_mid_x, tail_mid_y, fs * 0.65, unit,
+            0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, tail_mid_x - fs * 0.45 * f, tail_mid_y - fs * 0.45,
+            fs * 0.55, unit, 0xffffff, 0xf8fafc, 0xe2e8f0)
+        head_x = fs * 0.95 * f
+        head_y = body_y - fs * 0.95
+        animal_canvas_cube(b, head_x, head_y, fs * 0.95, unit,
+            0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, head_x + fs * 0.45 * f, head_y + fs * 0.15,
+            fs * 0.55, unit, 0xffffff, 0xf8fafc, 0xe2e8f0)
+        animal_canvas_cube(b, head_x + fs * 0.75 * f, head_y + fs * 0.05,
+            fs * 0.28, unit, 0x0f172a, 0x020617, 0x020617)
+        animal_canvas_cube(b, head_x + fs * 0.25 * f, head_y - fs * 0.18,
+            fs * 0.2, unit, 0x0f172a, 0x020617, 0x020617)
+        animal_canvas_cube(b, head_x - fs * 0.25, head_y - fs * 0.85,
+            fs * 0.4, unit, 0xea580c, 0x7c2d12, 0x431407)
+        animal_canvas_cube(b, head_x + fs * 0.25, head_y - fs * 0.85,
+            fs * 0.4, unit, 0xea580c, 0x7c2d12, 0x431407)
+        b.animal_sprite = false
+        return
+    }
+    if kind == 12 {
+        // Transfer the cat's QML Canvas cube centers, sizes, colors, and draw
+        // order through the same imported-grid mapping as the fox.
+        source_scale = source_grid / 28.8
+        source_s = math.round(5.0 * source_scale) * 2.2
+        unit = source_s / source_grid
+        ks = 0.75
+        f = if b.facing == 1 { -1.0 } else { 1.0 }
+        k_bob = if walking { math.abs_float(stride_sin) * ks * 0.15 } else { 0.0 }
+        sit = if sitting { ks * 0.45 } else { 0.0 }
+        body_y = -ks * 0.65 - k_bob + sit
+        leg_swing = if walking { stride_sin * ks * 0.35 } else { 0.0 }
+        if sitting {
+            animal_canvas_cube(b, ks * 0.45 * f, 0.0, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+            animal_canvas_cube(b, -ks * 0.2 * f, 0.0, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+        } else {
+            animal_canvas_cube(b, -ks * 0.7 * f, leg_swing, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+            animal_canvas_cube(b, -ks * 0.25 * f, -leg_swing, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+            animal_canvas_cube(b, ks * 0.25 * f, -leg_swing, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+            animal_canvas_cube(b, ks * 0.7 * f, leg_swing, ks * 0.3, unit,
+                0xf8fafc, 0xe2e8f0, 0xcbd5e1)
+        }
+        animal_canvas_cube(b, 0.0, body_y, ks * 1.15, unit,
+            0xf97316, 0xea580c, 0xc2410c)
+        animal_canvas_cube(b, ks * 0.45 * f, body_y - ks * 0.15, ks * 0.65, unit,
+            0xffffff, 0xf8fafc, 0xe2e8f0)
+        tail_x = -ks * 0.85 * f
+        tail_y = body_y - ks * 0.4
+        animal_canvas_cube(b, tail_x, tail_y - ks * 0.3, ks * 0.4, unit,
+            0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, tail_x - ks * 0.25 * f, tail_y - ks * 0.8,
+            ks * 0.35, unit, 0xffffff, 0xf8fafc, 0xe2e8f0)
+        head_x = ks * 0.85 * f
+        head_y = body_y - ks * 0.85
+        animal_canvas_cube(b, head_x, head_y, ks * 0.88, unit,
+            0xf97316, 0xea580c, 0xc2410c)
+        animal_canvas_cube(b, head_x + ks * 0.45 * f, head_y + ks * 0.18,
+            ks * 0.45, unit, 0xffffff, 0xf8fafc, 0xe2e8f0)
+        animal_canvas_cube(b, head_x + ks * 0.65 * f, head_y + ks * 0.08,
+            ks * 0.2, unit, 0xf472b6, 0xec4899, 0xdb2777)
+        animal_canvas_cube(b, head_x + ks * 0.22 * f, head_y - ks * 0.16,
+            ks * 0.2, unit, 0x10b981, 0x059669, 0x047857)
+        animal_canvas_cube(b, head_x - ks * 0.22, head_y - ks * 0.75,
+            ks * 0.35, unit, 0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, head_x + ks * 0.22, head_y - ks * 0.75,
+            ks * 0.35, unit, 0xea580c, 0xc2410c, 0x9a3412)
+        animal_canvas_cube(b, head_x + ks * 0.15 * f, head_y - ks * 0.65,
+            ks * 0.18, unit, 0xf472b6, 0xec4899, 0xdb2777)
+        b.animal_sprite = false
+        return
+    }
+    if kind == 13 {
+        // Transfer the sheep's Canvas cubes, including its wool cluster,
+        // charcoal face, eye and ears, through the source-grid projection.
+        source_scale = source_grid / 28.8
+        source_s = math.round(5.0 * source_scale) * 2.2
+        unit = source_s / source_grid
+        shs = 0.85
+        f = if b.facing == 1 { -1.0 } else { 1.0 }
+        sh_bob = if walking { math.abs_float(stride_sin) * shs * 0.18 } else { 0.0 }
+        leg_swing = if walking { stride_sin * shs * 0.38 } else { 0.0 }
+        animal_canvas_cube(b, -shs * 0.75 * f, leg_swing, shs * 0.35, unit,
+            0x334155, 0x1e293b, 0x0f172a)
+        animal_canvas_cube(b, -shs * 0.25 * f, -leg_swing, shs * 0.35, unit,
+            0x334155, 0x1e293b, 0x0f172a)
+        animal_canvas_cube(b, shs * 0.25 * f, -leg_swing, shs * 0.35, unit,
+            0x334155, 0x1e293b, 0x0f172a)
+        animal_canvas_cube(b, shs * 0.75 * f, leg_swing, shs * 0.35, unit,
+            0x334155, 0x1e293b, 0x0f172a)
+        body_y = -shs * 0.8 - sh_bob
+        animal_canvas_cube(b, 0.0, body_y, shs * 1.45, unit,
+            0xffffff, 0xf8fafc, 0xe2e8f0)
+        animal_canvas_cube(b, -shs * 0.6 * f, body_y - shs * 0.35,
+            shs * 1.1, unit, 0xf8fafc, 0xf1f5f9, 0xcbd5e1)
+        animal_canvas_cube(b, shs * 0.35 * f, body_y - shs * 0.35,
+            shs * 1.1, unit, 0xffffff, 0xf8fafc, 0xe2e8f0)
+        head_x = shs * 1.05 * f
+        head_y = body_y - shs * 0.65
+        animal_canvas_cube(b, head_x, head_y, shs * 0.85, unit,
+            0x334155, 0x1e293b, 0x0f172a)
+        animal_canvas_cube(b, head_x, head_y - shs * 0.65, shs * 0.55, unit,
+            0xffffff, 0xf8fafc, 0xe2e8f0)
+        animal_canvas_cube(b, head_x + shs * 0.3 * f, head_y - shs * 0.12,
+            shs * 0.2, unit, 0xf8fafc, 0xe2e8f0, 0x020617)
+        animal_canvas_cube(b, head_x - shs * 0.35, head_y + shs * 0.15,
+            shs * 0.35, unit, 0x1e293b, 0x0f172a, 0x020617)
+        animal_canvas_cube(b, head_x + shs * 0.35, head_y + shs * 0.15,
+            shs * 0.35, unit, 0x1e293b, 0x0f172a, 0x020617)
+        b.animal_sprite = false
+        return
+    }
+    if kind == 14 {
+        // Transfer the pig's source cube sequence and its exact palette.
+        source_scale = source_grid / 28.8
+        source_s = math.round(5.0 * source_scale) * 2.2
+        unit = source_s / source_grid
+        ps = 0.82
+        f = if b.facing == 1 { -1.0 } else { 1.0 }
+        pig_bob = if walking { math.abs_float(stride_sin) * ps * 0.18 } else { 0.0 }
+        leg_swing = if walking { stride_sin * ps * 0.38 } else { 0.0 }
+        animal_canvas_cube(b, -ps * 0.7 * f, leg_swing, ps * 0.35, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        animal_canvas_cube(b, -ps * 0.25 * f, -leg_swing, ps * 0.35, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        animal_canvas_cube(b, ps * 0.25 * f, -leg_swing, ps * 0.35, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        animal_canvas_cube(b, ps * 0.7 * f, leg_swing, ps * 0.35, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        body_y = -ps * 0.75 - pig_bob
+        animal_canvas_cube(b, 0.0, body_y, ps * 1.35, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        tail_x = -ps * 0.95 * f
+        tail_y = body_y - ps * 0.4
+        animal_canvas_cube(b, tail_x, tail_y, ps * 0.35, unit,
+            0xec4899, 0xdb2777, 0xbe185d)
+        animal_canvas_cube(b, tail_x - ps * 0.25 * f, tail_y - ps * 0.25,
+            ps * 0.25, unit, 0xf472b6, 0xec4899, 0xdb2777)
+        head_x = ps * 0.95 * f
+        head_y = body_y - ps * 0.7
+        animal_canvas_cube(b, head_x, head_y, ps * 0.95, unit,
+            0xf472b6, 0xec4899, 0xdb2777)
+        snout_x = head_x + ps * 0.65 * f
+        snout_y = head_y + ps * 0.15
+        animal_canvas_cube(b, snout_x, snout_y, ps * 0.52, unit,
+            0xfbcfe8, 0xf472b6, 0xec4899)
+        animal_canvas_cube(b, snout_x + ps * 0.22 * f, snout_y + ps * 0.05,
+            ps * 0.18, unit, 0x831843, 0x500724, 0x500724)
+        animal_canvas_cube(b, head_x + ps * 0.18 * f, head_y - ps * 0.18,
+            ps * 0.2, unit, 0x0f172a, 0x020617, 0x020617)
+        animal_canvas_cube(b, head_x - ps * 0.25, head_y - ps * 0.68,
+            ps * 0.38, unit, 0xec4899, 0xdb2777, 0x9d174d)
+        animal_canvas_cube(b, head_x + ps * 0.25, head_y - ps * 0.68,
+            ps * 0.38, unit, 0xec4899, 0xdb2777, 0x9d174d)
+        b.animal_sprite = false
+        return
+    }
+    b.animal_sprite = false
+}
+
+glow_ring(b: *Batch, height: float, depth: float, radius: float,
+    colour: Vec3, alpha: float) -> int {
+    start = geometry.mesh_vertex_count(b.glows)
+    for (i = 0; i < 24; i++) {
+        angle = i * 2.0 * PI / 24.0
+        u = math.cos(angle) * radius
+        v = -height + math.sin(angle) * radius
+        p = billboard_point(b, u, v, depth)
+        _ = vertex(b.glows, p, colour, alpha)
+    }
+    return start
+}
+
+radial_glow(b: *Batch, height: float, radius: float, inner: int, middle: int,
+    outer: int, inner_alpha: float, middle_alpha: float,
+    inner_radius: float, middle_radius: float) {
+    if b.mesh == null { return }
+    origin = b.origin
+    screen_x = origin.x - origin.z
+    screen_y = (origin.x + origin.z) * 0.5 - (origin.y + height * b.size) * LEVEL
+    r = radius * b.size
+    clip = b.clip
+    if clip.valid && (screen_x + r < clip.left || screen_x - r > clip.right ||
+        screen_y + r < clip.top || screen_y - r > clip.bottom) { return }
+    if b.glows == null { b.glows = geometry.mesh_create() }
+    // Lie in the view plane. This moves the gradient toward the camera
+    // without changing its projected center, matching the QML canvas overlay.
+    depth = height + 0.72
+    inner_colour = rgb(inner)
+    middle_colour = rgb(middle)
+    outer_colour = rgb(outer)
+    center_index = vertex(b.glows, billboard_point(b, 0.0, -height, depth),
+        inner_colour, inner_alpha)
+    inner_start = glow_ring(b, height, depth, inner_radius,
+        inner_colour, inner_alpha)
+    middle_start = glow_ring(b, height, depth, middle_radius,
+        middle_colour, middle_alpha)
+    outer_start = glow_ring(b, height, depth, radius, outer_colour, 0.0)
+    for (i = 0; i < 24; i++) {
+        next = (i + 1) % 24
+        _ = geometry.mesh_push_index(b.glows, center_index)
+        _ = geometry.mesh_push_index(b.glows, inner_start + i)
+        _ = geometry.mesh_push_index(b.glows, inner_start + next)
+        _ = geometry.mesh_push_index(b.glows, inner_start + i)
+        _ = geometry.mesh_push_index(b.glows, middle_start + i)
+        _ = geometry.mesh_push_index(b.glows, middle_start + next)
+        _ = geometry.mesh_push_index(b.glows, inner_start + i)
+        _ = geometry.mesh_push_index(b.glows, middle_start + next)
+        _ = geometry.mesh_push_index(b.glows, inner_start + next)
+        _ = geometry.mesh_push_index(b.glows, middle_start + i)
+        _ = geometry.mesh_push_index(b.glows, outer_start + i)
+        _ = geometry.mesh_push_index(b.glows, outer_start + next)
+        _ = geometry.mesh_push_index(b.glows, middle_start + i)
+        _ = geometry.mesh_push_index(b.glows, outer_start + next)
+        _ = geometry.mesh_push_index(b.glows, middle_start + next)
+    }
+}
+
+prop(b: *Batch, kind: int, t: float) {
+    b.stroke_width_px = 0.6
+    b.outline = true
+    b.outline_brightness = 0.78
+    if kind == 15 {
+        // The QML bench uses four metal feet, tied side braces, armrests,
+        // back uprights, three seat boards and two broad back boards.
+        iron_top = 0x475569
+        iron_left = 0x334155
+        iron_right = 0x1e293b
+        wood_top = 0xd97706
+        wood_left = 0xb45309
+        wood_right = 0x78350f
+        for (ix = 0; ix <= 1; ix++) {
+            x = -0.305
+            if ix == 1 { x = 0.295 }
+            for (iz = 0; iz <= 1; iz++) {
+                z = -0.155
+                if iz == 1 { z = 0.145 }
+                box3(b, x, 0.0, z, 0.09, 0.25, 0.09, iron_top, iron_left, iron_right)
+            }
+        }
+        box3(b, -0.305, 0.225, -0.005, 0.11, 0.075, 0.41, iron_top, iron_left, iron_right)
+        box3(b, 0.295, 0.225, -0.005, 0.11, 0.075, 0.41, iron_top, iron_left, iron_right)
+        box3(b, -0.31, 0.375, -0.0225, 0.10, 0.06, 0.375, iron_top, iron_left, iron_right)
+        box3(b, 0.29, 0.375, -0.0225, 0.10, 0.06, 0.375, iron_top, iron_left, iron_right)
+        box3(b, -0.305, 0.30, -0.155, 0.09, 0.40, 0.09, iron_top, iron_left, iron_right)
+        box3(b, 0.295, 0.30, -0.155, 0.09, 0.40, 0.09, iron_top, iron_left, iron_right)
+        for (i = 0; i < 3; i++) {
+            z = i * 0.135 - 0.105
+            box3(b, -0.005, 0.26, z, 0.77, 0.04, 0.11, wood_top, wood_left, wood_right)
+        }
+        box3(b, -0.005, 0.475, -0.18, 0.77, 0.11, 0.06, wood_top, wood_left, wood_right)
+        box3(b, -0.005, 0.625, -0.18, 0.77, 0.11, 0.06, wood_top, wood_left, wood_right)
+    } else if kind == catalog.LAMP {
+        stone_top = 0x64748b
+        stone_left = 0x475569
+        stone_right = 0x334155
+        metal_top = 0x334155
+        metal_left = 0x1e293b
+        metal_right = 0x0f172a
+        gold_top = 0xfef08a
+        gold_left = 0xfacc15
+        gold_right = 0xca8a04
+        box3(b, 0.0, 0.0, 0.0, 0.40, 0.125, 0.40, stone_top, stone_left, stone_right)
+        box3(b, 0.0, 0.125, 0.0, 0.30, 0.10, 0.30, stone_top, stone_left, stone_right)
+        box3(b, 0.0, 0.225, 0.0, 0.14, 0.80, 0.14, metal_top, metal_left, metal_right)
+        box3(b, 0.0, 1.025, 0.0, 0.25, 0.09, 0.25, metal_top, metal_left, metal_right)
+        box3(b, 0.0, 1.115, 0.0, 0.40, 0.07, 0.40, metal_top, metal_left, metal_right)
+        glow = 0.5
+        if t > 0.0 { glow = 0.675 + math.sin(t * 2.0 * PI / 8.0) * 0.275 }
+        b.outline = false
+        box3(b, 0.0, 1.185, 0.0, 0.25, 0.275, 0.25,
+            gold_top, gold_left, gold_right)
+        b.outline = true
+        for (ix = 0; ix <= 1; ix++) {
+            x = -0.17
+            if ix == 1 { x = 0.17 }
+            for (iz = 0; iz <= 1; iz++) {
+                z = -0.17
+                if iz == 1 { z = 0.17 }
+                box3(b, x, 1.185, z, 0.06, 0.275, 0.06,
+                    metal_top, metal_left, metal_right)
+            }
+        }
+        box3(b, 0.0, 1.46, 0.0, 0.44, 0.08, 0.44, metal_top, metal_left, metal_right)
+        box3(b, 0.0, 1.54, 0.0, 0.32, 0.08, 0.32, metal_top, metal_left, metal_right)
+        box3(b, 0.0, 1.62, 0.0, 0.16, 0.08, 0.16, metal_top, metal_left, metal_right)
+        box3(b, 0.0, 1.70, 0.0, 0.06, 0.09, 0.06, metal_top, metal_left, metal_right)
+        glow_alpha = 0.55 + glow * 0.45
+        glow_radius = 0.55 + glow * 0.125
+        glow_inner = 0.10
+        glow_middle = glow_inner + (glow_radius - glow_inner) * 0.50
+        radial_glow(b, 1.35, glow_radius,
+            0xfef08a, 0xfbbf24, 0xf59e0b,
+            0.45 * glow_alpha, 0.25 * glow_alpha, glow_inner, glow_middle)
+    } else if kind == catalog.FOUNTAIN {
+        fountain_top = 0x94a3b8
+        fountain_left = 0x64748b
+        fountain_right = 0x475569
+        water_top = 0x38bdf8
+        water_left = 0x0284c7
+        water_right = 0x0369a1
+        iso_box(b, -0.85, -0.85, 0.0, 1.7, 1.7, 0.45,
+            fountain_top, fountain_left, fountain_right)
+        b.outline = false
+        iso_box(b, -0.7, -0.7, 0.38, 1.4, 1.4, 0.08,
+            water_top, water_left, water_right)
+        b.outline = true
+        iso_box(b, -0.35, -0.35, 0.45, 0.7, 0.7, 0.5,
+            fountain_top, fountain_left, fountain_right)
+        iso_box(b, -0.45, -0.45, 0.95, 0.9, 0.9, 0.22,
+            fountain_top, fountain_left, fountain_right)
+        b.outline = false
+        iso_box(b, -0.35, -0.35, 1.12, 0.7, 0.7, 0.06,
+            water_top, water_left, water_right)
+        b.outline = true
+        iso_box(b, -0.12, -0.12, 1.17, 0.24, 0.24, 0.3,
+            fountain_top, fountain_left, fountain_right)
+        if b.mesh != null {
+            for (i = 0; i < 4; i++) {
+                phase = t * 2.0 / 2.4 + i * 0.25
+                f = phase - math.floor(phase)
+                drop = 0.735 + math.sin(f * PI) * 0.175 - math.max_float(f - 0.5, 0.0) * 0.30
+                du = 0.25
+                dv = 0.05
+                if i == 1 { du = -0.25; dv = -0.05 }
+                if i == 2 { du = 0.05; dv = 0.25 }
+                if i == 3 { du = -0.05; dv = -0.25 }
+                // QML draws small fading circles after the fountain mesh.
+                // Use its projected isometric position and camera-facing
+                // alpha geometry instead of a depth-occluded translucent cube.
+                screen_u = (du - dv) * f * 0.5
+                screen_v = (du + dv) * f * 0.25 - drop
+                particle_circle(b, screen_u, screen_v,
+                    0.08 * 6.0 * catalog.default_scale(kind) / 28.8,
+                    0xf0f9ff, 1.0 - f * 0.60)
+            }
+        }
+    } else if kind == catalog.CAMPFIRE {
+        rock_top = 0x94a3b8
+        rock_left = 0x64748b
+        rock_right = 0x475569
+        log_top = 0x92400e
+        log_left = 0x78350f
+        log_right = 0x451a03
+        stone_u = [-0.7, -0.5, 0.0, 0.5, 0.7, 0.5, 0.0, -0.5]
+        stone_v = [-0.2, -0.6, -0.7, -0.6, -0.1, 0.4, 0.6, 0.4]
+        for (i = 0; i < 8; i++) {
+            iso_box(b, stone_u[i] - 0.14, stone_v[i] - 0.14, 0.0,
+                0.28, 0.28, 0.22, rock_top, rock_left, rock_right)
+        }
+        b.outline = false
+        box3(b, 0.0, 0.0, 0.0, 0.40, 0.05, 0.40,
+            0xf97316, 0xea580c, 0xc2410c)
+        b.outline = true
+        iso_box(b, -0.6, -0.14, 0.08, 1.2, 0.28, 0.18,
+            log_top, log_left, log_right)
+        iso_box(b, -0.14, -0.6, 0.20, 0.28, 1.2, 0.18,
+            log_top, log_left, log_right)
+        cycle = t / 1.2
+        flicker = math.sin(cycle * 4.0 * PI) * 0.08
+        lean = math.cos(cycle * 6.0 * PI) * 0.08
+        flame_red = 0xef4444
+        flame_red_left = 0xdc2626
+        flame_red_right = 0xb91c1c
+        flame_orange = 0xf97316
+        flame_orange_left = 0xea580c
+        flame_orange_right = 0xc2410c
+        flame_yellow = 0xfacc15
+        flame_yellow_left = 0xeab308
+        flame_yellow_right = 0xca8a04
+        b.outline = false
+        iso_box(b, -0.35 + flicker, -0.35 + lean, 0.28, 0.7, 0.7, 0.55,
+            flame_red, flame_red_left, flame_red_right)
+        iso_box(b, -0.25 - lean, -0.25 + flicker, 0.50, 0.5, 0.5, 0.65,
+            flame_orange, flame_orange_left, flame_orange_right)
+        iso_box(b, -0.15 + lean, -0.15 - flicker, 0.75, 0.3, 0.3, 0.70,
+            flame_yellow, flame_yellow_left, flame_yellow_right)
+        b.outline = true
+        fire_radius = 0.60 + math.sin(cycle * 8.0 * PI) * 0.075
+        fire_inner = 0.05
+        fire_middle = fire_inner + (fire_radius - fire_inner) * 0.50
+        radial_glow(b, 0.30, fire_radius,
+            0xfed7aa, 0xf97316, 0xdc2626, 0.40, 0.20,
+            fire_inner, fire_middle)
+        if b.mesh != null {
+            for (i = 0; i < 3; i++) {
+                phase = cycle + i / 3.0
+                f = phase - math.floor(phase)
+                wobble = math.sin(f * 2.0 * PI + i) * 0.20
+                screen_u = wobble * 0.5
+                screen_v = wobble * 0.25 - (1.3 + f * 1.5) * 0.5
+                radius = (0.05 + f * 0.04) * 6.0 * catalog.default_scale(kind) / 28.8
+                // QML paints each ember as a fading canvas circle after the
+                // fire, so render a camera-facing particle rather than a cube.
+                particle_circle(b, screen_u, screen_v, radius, 0xfef08a,
+                    math.sin(f * PI) * 0.70)
+            }
+        }
+    } else if kind == 19 {
+        // Transfer the QML's source (u,v,w) boxes directly so every clump,
+        // stem, and flower head lands at the same isometric coordinates.
+        iso_box(b, -0.7, -0.7, 0.0, 1.4, 1.4, 0.18,
+            0x5c2e0b, 0x451a03, 0x2e1202)
+        iso_box(b, -0.6, -0.5, 0.16, 0.5, 0.5, 0.2,
+            0x22c55e, 0x16a34a, 0x15803d)
+        iso_box(b, 0.1, -0.6, 0.16, 0.5, 0.5, 0.2,
+            0x22c55e, 0x16a34a, 0x15803d)
+        iso_box(b, -0.3, 0.1, 0.16, 0.6, 0.5, 0.2,
+            0x22c55e, 0x16a34a, 0x15803d)
+
+        // QML's flower sway timer never runs in its isAnimatedProp condition;
+        // its initial sway is therefore zero in every source-rendered frame.
+        b.outline = false
+        iso_box(b, -0.05, -0.15, 0.3, 0.1, 0.1, 0.6,
+            0x22c55e, 0x16a34a, 0x15803d)
+        b.outline = true
+        iso_box(b, -0.22, -0.22, 0.85, 0.44, 0.44, 0.22,
+            0xf43f5e, 0xe11d48, 0xbe123c)
+        b.outline = false
+        iso_box(b, -0.1, -0.1, 1.05, 0.2, 0.2, 0.1,
+            0xfacc15, 0xeab308, 0xca8a04)
+
+        iso_box(b, -0.49, -0.34, 0.3, 0.08, 0.08, 0.45,
+            0x22c55e, 0x16a34a, 0x15803d)
+        b.outline = true
+        iso_box(b, -0.63, -0.48, 0.72, 0.36, 0.36, 0.28,
+            0xfde047, 0xfacc15, 0xca8a04)
+
+        b.outline = false
+        iso_box(b, 0.36, 0.16, 0.3, 0.08, 0.08, 0.52,
+            0x22c55e, 0x16a34a, 0x15803d)
+        b.outline = true
+        iso_box(b, 0.22, 0.02, 0.78, 0.36, 0.36, 0.24,
+            0x38bdf8, 0x0284c7, 0x0369a1)
+
+        b.outline = false
+        iso_box(b, -0.19, 0.36, 0.25, 0.08, 0.08, 0.35,
+            0x22c55e, 0x16a34a, 0x15803d)
+        b.outline = true
+        iso_box(b, -0.31, 0.24, 0.58, 0.32, 0.32, 0.2,
+            0xc084fc, 0xa855f7, 0x7e22ce)
+    } else if kind == 20 {
+        fence_top = 0xd97706
+        fence_left = 0xb45309
+        fence_right = 0x78350f
+        iso_box(b, -0.75, -0.14, 0.0, 0.28, 0.28, 1.25,
+            fence_top, fence_left, fence_right)
+        iso_box(b, -0.70, -0.10, 1.25, 0.18, 0.18, 0.12,
+            fence_top, fence_left, fence_right)
+        iso_box(b, 0.47, -0.14, 0.0, 0.28, 0.28, 1.25,
+            fence_top, fence_left, fence_right)
+        iso_box(b, 0.52, -0.10, 1.25, 0.18, 0.18, 0.12,
+            fence_top, fence_left, fence_right)
+        iso_box(b, -0.75, -0.06, 0.38, 1.5, 0.12, 0.18,
+            fence_top, fence_left, fence_right)
+        iso_box(b, -0.75, -0.06, 0.82, 1.5, 0.12, 0.18,
+            fence_top, fence_left, fence_right)
+    } else if kind == 21 {
+        bridge_top = 0xd97706
+        bridge_left = 0xb45309
+        bridge_right = 0x78350f
+        dark_top = 0x92400e
+        dark_left = 0x78350f
+        dark_right = 0x451a03
+        iso_box(b, -0.75, -0.75, 0.0, 0.25, 0.25, 0.4,
+            dark_top, dark_left, dark_right)
+        iso_box(b, 0.50, -0.75, 0.0, 0.25, 0.25, 0.4,
+            dark_top, dark_left, dark_right)
+        iso_box(b, -0.75, 0.50, 0.0, 0.25, 0.25, 0.4,
+            dark_top, dark_left, dark_right)
+        iso_box(b, 0.50, 0.50, 0.0, 0.25, 0.25, 0.4,
+            dark_top, dark_left, dark_right)
+
+        // Four full-width boards rise and fall across the arched footbridge.
+        iso_box(b, -0.65, -0.75, 0.32, 1.3, 0.35, 0.1,
+            bridge_top, bridge_left, bridge_right)
+        iso_box(b, -0.65, -0.40, 0.42, 1.3, 0.38, 0.1,
+            bridge_top, bridge_left, bridge_right)
+        iso_box(b, -0.65, -0.02, 0.50, 1.3, 0.42, 0.1,
+            bridge_top, bridge_left, bridge_right)
+        iso_box(b, -0.65, 0.40, 0.32, 1.3, 0.35, 0.1,
+            bridge_top, bridge_left, bridge_right)
+
+        // Three rail posts and a continuous cap on each side.
+        iso_box(b, -0.75, -0.75, 0.4, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, -0.75, 0.0, 0.55, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, -0.75, 0.65, 0.4, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, -0.75, -0.75, 0.9, 0.1, 1.5, 0.08,
+            bridge_top, bridge_left, bridge_right)
+        iso_box(b, 0.65, -0.75, 0.4, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, 0.65, 0.0, 0.55, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, 0.65, 0.65, 0.4, 0.1, 0.1, 0.5,
+            dark_top, dark_left, dark_right)
+        iso_box(b, 0.65, -0.75, 0.9, 0.1, 1.5, 0.08,
+            bridge_top, bridge_left, bridge_right)
+    } else {
+        rock_top = 0x94a3b8
+        rock_left = 0x64748b
+        rock_right = 0x475569
+        moss_top = 0x22c55e
+        moss_left = 0x16a34a
+        moss_right = 0x15803d
+        iso_box(b, -0.55, -0.55, 0.0, 0.45, 0.45, 0.12,
+            rock_top, rock_left, rock_right)
+        b.outline = false
+        iso_box(b, -0.50, -0.30, 0.11, 0.18, 0.16, 0.04,
+            moss_top, moss_left, moss_right)
+        b.outline = true
+        iso_box(b, -0.15, -0.15, 0.0, 0.52, 0.48, 0.14,
+            rock_top, rock_left, rock_right)
+        b.outline = false
+        iso_box(b, 0.05, -0.05, 0.13, 0.20, 0.18, 0.04,
+            moss_top, moss_left, moss_right)
+        b.outline = true
+        iso_box(b, 0.15, 0.25, 0.0, 0.46, 0.42, 0.12,
+            rock_top, rock_left, rock_right)
+    }
+    b.outline = false
+}
+
+// Five rows of three dots, stored as octal masks in reading order.
+glyph(code: int) -> int {
+    digits = [0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71222, 0o75757, 0o75717]
+    letters = [0o25755, 0o65656, 0o34443, 0o65556, 0o74647, 0o74644, 0o34553, 0o55755, 0o72227,
+        0o11152, 0o56465, 0o44447, 0o57555, 0o57755, 0o75557, 0o75744, 0o75571, 0o65655,
+        0o34216, 0o72222, 0o55557, 0o55552, 0o55575, 0o55255, 0o55222, 0o71247]
+    if code >= 48 && code <= 57 { return digits[code - 48] }
+    if code >= 65 && code <= 90 { return letters[code - 65] }
+    return 0
+}
+
+clock_dot(b: *Batch, rotation: int, x: float, y: float, width: float,
+    top: int, left: int, right: int, stroke_ink: int = 0x000000,
+    stroke_opacity: float = 0.22) {
+    // Clock cards rotate in the view plane, like the original floating clock.
+    u = x
+    v = y
+    if rotation == 1 { u = y; v = -x }
+    if rotation == 2 { u = -x; v = -y }
+    if rotation == 3 { u = -y; v = x }
+    old_outline = b.outline
+    b.outline = true
+    fraction = math.min_float(0.12, 1.6 / math.max_float(1.0, b.zoom * width))
+    box(b, u * 0.5, v, -u * 0.5, width * 0.5, width * 0.68, width * 0.5,
+        top, 7, 1.0, left, right, stroke_ink, stroke_opacity, fraction)
+    b.outline = old_outline
+}
+
+clock_text(b: *Batch, rotation: int, text: string, y: float, step: float,
+    top: int, left: int, right: int) {
+    letters = string.bytes(text)
+    char_count = 0
+    byte_index = 0
+    while byte_index < letters.len {
+        first = letters[byte_index] as int
+        width = if first >= 240 { 4 } else if first >= 224 { 3 } else if first >= 192 { 2 } else { 1 }
+        units = if width == 4 { 2 } else { 1 }
+        char_count += units
+        byte_index += width
+    }
+    start = -((char_count * 4 - 2) * step) * 0.5
+    byte_index = 0
+    char_index = 0
+    while byte_index < letters.len {
+        first = letters[byte_index] as int
+        width = if first >= 240 { 4 } else if first >= 224 { 3 } else if first >= 192 { 2 } else { 1 }
+        code = if first < 128 { first } else { -1 }
+        map = glyph(code)
+        for (row = 0; row < 5; row++) {
+            for (col = 0; col < 3; col++) {
+                if (map & (1 << (14 - row * 3 - col))) == 0 { continue }
+                clock_dot(b, rotation, start + (char_index * 4 + col) * step,
+                    y + (4 - row) * step * 0.87, step * 0.90, top, left, right)
+            }
+        }
+        byte_index += width
+        units = if width == 4 { 2 } else { 1 }
+        char_index += units
+    }
+}
+
+clock_glyph(b: *Batch, rotation: int, code: int, col_offset: int,
+    x_start: float, y: float, x_step: float, y_step: float,
+    top: int, left: int, right: int) {
+    map = glyph(code)
+    for (row = 0; row < 5; row++) {
+        for (col = 0; col < 3; col++) {
+            if (map & (1 << (14 - row * 3 - col))) == 0 { continue }
+            clock_dot(b, rotation, x_start + (col_offset + col) * x_step,
+                y + (4 - row) * y_step, x_step * 0.90, top, left, right)
+        }
+    }
+}
+
+clock_face(b: *Batch, hour: int, minute: int, second: int, year: int, month: int, day: int) {
+    hour_tens = hour / 10
+    hour_ones = hour % 10
+    minute_tens = minute / 10
+    minute_ones = minute % 10
+    rotation = b.facing
+    b.facing = 0
+    x_step = 0.29
+    y_step = x_step * 1.35 / 1.55
+    x_start = -8.0 * x_step
+    time_top = adjust_color(b.accent, 0.35)
+    time_right = adjust_color(b.accent, -0.32)
+    clock_glyph(b, rotation, hour_tens + 48, 0, x_start, -0.12, x_step, y_step,
+        time_top, b.accent, time_right)
+    clock_glyph(b, rotation, hour_ones + 48, 4, x_start, -0.12, x_step, y_step,
+        time_top, b.accent, time_right)
+    clock_glyph(b, rotation, minute_tens + 48, 10, x_start, -0.12, x_step, y_step,
+        time_top, b.accent, time_right)
+    clock_glyph(b, rotation, minute_ones + 48, 14, x_start, -0.12, x_step, y_step,
+        time_top, b.accent, time_right)
+    colon_glow = 0.45
+    if second % 2 == 0 { colon_glow = 0.95 }
+    clock_dot(b, rotation, x_start + 8.0 * x_step, -0.12 + 3.0 * y_step,
+        x_step * 0.90, adjust_color(b.accent, colon_glow),
+        adjust_color(b.accent, colon_glow * 0.7), adjust_color(b.accent, colon_glow * 0.3),
+        0xffffff, 0.30)
+    clock_dot(b, rotation, x_start + 8.0 * x_step, -0.12 + 1.0 * y_step,
+        x_step * 0.90, adjust_color(b.accent, colon_glow),
+        adjust_color(b.accent, colon_glow * 0.7), adjust_color(b.accent, colon_glow * 0.3),
+        0xffffff, 0.30)
+    if month < 1 || month > 12 || year < 1 { return }
+    date = calendar.from_civil(year, month, day, 0, 0, 0)
+    localized = voxel_localized_date(year, month, day)
+    if localized != null {
+        date_label = string.from_cstr(localized)
+        free(localized)
+    } else {
+        date_label = string.to_upper(calendar.strftime(date, "%a  %-d  %b"))
+    }
+    date_top = adjust_color(b.foreground, 0.40)
+    date_right = adjust_color(b.foreground, -0.35)
+    clock_text(b, rotation, date_label, -0.86, 0.12,
+        date_top, b.foreground, date_right)
+}
+
+sample_time(kind: int, profile: int, t: float) -> float {
+    step = catalog.animation_interval(kind, profile)
+    if step == 0.0 { return 0.0 }
+    return math.floor(t / step) * step
+}
+
+source_grid_pixels(w: *World) -> float {
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    return math.round(source_eight * 3.6 * 0.5) * 2.0
+}
+
+source_grid_unit(w: *World) -> float {
+    source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+    return source_eight * 3.6
+}
+
+piece(batch: *Batch, part: *Piece, profile: int, t: float, time: *os.LocalTime,
+    wind: float = 0.0, rustle: float = 0.0,
+    source_grid: float = 28.0) {
+    g_mesh_depth_bias = batch.depth_bias
+    kind = part.kind
+    position = part.pos
+    batch.item = part
+    batch.selected = part.selected
+    batch.size = part.size
+    batch.origin = triple(position.x, part.bottom, position.z)
+    batch.screen_angle = 0.0
+    batch.screen_pivot = batch.origin
+    batch.facing = 0
+    if catalog.is_prop(kind) || kind == catalog.CLOCK { batch.facing = part.facing }
+    if catalog.is_block(kind) {
+        block(batch, kind)
+    } else if catalog.is_tree(kind) {
+        tree_time = if part.id == "" { wind } else { part.animation_time }
+        tree(batch, kind, sample_time(kind, 2, tree_time), profile == 2, rustle)
+    } else if catalog.is_animal(kind) {
+        stride = 0.0
+        anchor = part.from_pose
+        batch.facing = part.animal_facing
+        batch.origin = triple(anchor.cell.x, anchor.bottom, anchor.cell.z)
+        if part.walking {
+            target = part.to_pose
+            p = part.progress
+            f = 2.0 * p * p
+            if p >= 0.5 { f = 1.0 - 2.0 * (1.0 - p) * (1.0 - p) }
+            stride = part.walk_step
+            hop = 7.0 / source_grid
+            if kind == 10 { hop = 10.0 / source_grid }
+            batch.origin = triple(lerp(anchor.cell.x, target.cell.x, f),
+                lerp(anchor.bottom, target.bottom, f) + math.sin(f * PI) * hop,
+                lerp(anchor.cell.z, target.cell.z, f))
+        }
+        dip = 0.0
+        peck_time = part.peck
+        if profile == 0 { peck_time = part.peck_frame }
+        if peck_time > 0.0 {
+            elapsed = math.clamp_float(0.8 - peck_time, 0.0, 0.8)
+            phase = elapsed % 0.4
+            if phase < 0.18 {
+                left = 1.0 - phase / 0.18
+                dip = 1.0 - left * left
+            } else {
+                left = 1.0 - (phase - 0.18) / 0.22
+                dip = left * left
+            }
+        }
+        batch.outline = true
+        batch.outline_brightness = 0.82
+        animal(batch, kind, stride, dip, part.sitting, part.walking, source_grid)
+        batch.outline = false
+    } else if kind == catalog.CLOCK {
+        if time == null { clock_face(batch, 12, 0, 0, 2000, 1, 1) }
+        else { clock_face(batch, time.hour, time.minute, time.second, time.year, time.month, time.day) }
+    } else if kind == catalog.CLOUD {
+        // DesktopCard rotates clouds as a 2D Item around its rectangle center.
+        height = 34.0 * 2.2 / 28.8 * part.size
+        batch.screen_angle = part.facing * PI * 0.5
+        batch.screen_pivot = triple(position.x,
+            part.bottom - height * (0.5 - 0.72) / LEVEL, position.z)
+        cloud_shape(batch, 0xffffff, 0xe2e8f0, 0xcbd5e1, 0x94a3b8, 0x64748b, 0x475569)
+    } else {
+        // World animation_time advances only when the source QML timer fires;
+        // preserving that accumulated phase across profile changes avoids
+        // re-quantizing it to the new interval.
+        prop(batch, kind, part.animation_time)
+    }
+    g_mesh_depth_bias = 0.0
+}
+
+cloud_shape(b: *Batch, top: int, left: int, right: int,
+    shadow_top: int, shadow_left: int, shadow_right: int) {
+    // Keep solid box geometry for rays and bounds; paint the visible cloud as
+    // ordered camera-facing Canvas faces so later QML puffs cover earlier ones.
+    if b.probe || b.measure || b.mesh == null {
+        factor = 5.72 / (56.0 * 2.2)
+        s = 6.0 * 2.2
+        cloud_voxel(b, -1.5, 0.25, 0.0, 0.90, shadow_top, shadow_left, shadow_right, factor, s)
+        cloud_voxel(b, 0.0, 0.40, 0.0, 1.10, shadow_top, shadow_left, shadow_right, factor, s)
+        cloud_voxel(b, 1.4, 0.20, 0.0, 0.85, shadow_top, shadow_left, shadow_right, factor, s)
+        cloud_voxel(b, -2.0, 0.0, 0.0, 0.85, top, left, right, factor, s)
+        cloud_voxel(b, -1.0, 0.0, -1.0, 1.10, top, left, right, factor, s)
+        cloud_voxel(b, -1.0, 1.0, 0.0, 1.25, top, 0xf8fafc, 0xe2e8f0, factor, s)
+        cloud_voxel(b, 0.0, 0.0, 0.0, 1.35, top, 0xf1f5f9, right, factor, s)
+        cloud_voxel(b, -0.8, 0.4, 0.8, 0.90, top, left, right, factor, s)
+        cloud_voxel(b, 1.0, 0.0, -0.8, 1.15, top, left, right, factor, s)
+        cloud_voxel(b, 0.0, 1.0, -0.5, 1.40, top, 0xffffff, 0xe2e8f0, factor, s)
+        cloud_voxel(b, 0.5, 0.5, 1.0, 0.95, top, left, right, factor, s)
+        cloud_voxel(b, 1.0, 1.0, 0.0, 1.10, top, 0xf8fafc, 0xe2e8f0, factor, s)
+        cloud_voxel(b, 2.0, 0.0, 0.0, 0.80, top, left, right, factor, s)
+        return
+    }
+
+    s = 6.0 * 2.2
+    cx = 56.0 * 2.2 * 0.5
+    cy = 34.0 * 2.2 * 0.72
+    sy = s * 0.5
+    b.tree_layer = 0.0
+    cloud_canvas_cube(b, cx - s * 1.5, cy + sy * 0.5, s * 0.90,
+        shadow_top, shadow_left, shadow_right)
+    cloud_canvas_cube(b, cx, cy + sy * 0.8, s * 1.10,
+        shadow_top, shadow_left, shadow_right)
+    cloud_canvas_cube(b, cx + s * 1.4, cy + sy * 0.4, s * 0.85,
+        shadow_top, shadow_left, shadow_right)
+
+    // QML sorts the puffs by gx + gz, stable for equal keys, before painting.
+    cloud_canvas_puff(b, -2.0, 0.0, 0.0, 0.85, top, left, right)
+    cloud_canvas_puff(b, -1.0, 0.0, -1.0, 1.10, top, left, right)
+    cloud_canvas_puff(b, -1.0, 1.0, 0.0, 1.25,
+        top, 0xf8fafc, 0xe2e8f0)
+    cloud_canvas_puff(b, 0.0, 1.0, -0.5, 1.40,
+        top, 0xffffff, 0xe2e8f0)
+    cloud_canvas_puff(b, 0.0, 0.0, 0.0, 1.35, top, 0xf1f5f9, right)
+    cloud_canvas_puff(b, -0.8, 0.4, 0.8, 0.90, top, left, right)
+    cloud_canvas_puff(b, 1.0, 0.0, -0.8, 1.15, top, left, right)
+    cloud_canvas_puff(b, 1.0, 1.0, 0.0, 1.10,
+        top, 0xf8fafc, 0xe2e8f0)
+    cloud_canvas_puff(b, 0.5, 0.5, 1.0, 0.95, top, left, right)
+    cloud_canvas_puff(b, 2.0, 0.0, 0.0, 0.80, top, left, right)
+}
+
+cloud_canvas_puff(b: *Batch, gx: float, gy: float, gz: float, cube: float,
+    top: int, left: int, right: int) {
+    s = 6.0 * 2.2
+    cx = 56.0 * 2.2 * 0.5
+    cy = 34.0 * 2.2 * 0.72
+    sy = s * 0.5
+    // Match VoxelCloud.qml's canvas projection from each source voxel tuple.
+    x = cx + (gx - gz) * (s * 0.8)
+    y = cy + (gx + gz) * (sy * 0.45) - gy * (s * 0.85)
+    cloud_canvas_cube(b, x, y, s * cube, top, left, right)
+}
+
+cloud_canvas_cube(b: *Batch, x: float, y: float, size: float,
+    top: int, left: int, right: int) {
+    b.tree_layer += 0.35
+    g_mesh_depth_bias = b.depth_bias + b.tree_layer
+    half = size * 0.5
+    a = cloud_canvas_point(b, x, y - size - half)
+    c = cloud_canvas_point(b, x + size, y - size)
+    d = cloud_canvas_point(b, x, y - size + half)
+    e = cloud_canvas_point(b, x - size, y - size)
+    f = cloud_canvas_point(b, x, y + half)
+    g = cloud_canvas_point(b, x - size, y)
+    h = cloud_canvas_point(b, x + size, y)
+    cloud_canvas_face(b, a, c, d, e, top)
+    cloud_canvas_face(b, e, d, f, g, left)
+    cloud_canvas_face(b, d, c, h, f, right)
+    g_mesh_depth_bias = b.depth_bias
+}
+
+cloud_canvas_point(b: *Batch, x: float, y: float) -> Vec3 {
+    local_u = (x - 56.0 * 2.2 * 0.5) / 28.8
+    local_v = (y - 34.0 * 2.2 * 0.72) / 28.8
+    return screen_sway(b, billboard_point(b, local_u, local_v, 0.0))
+}
+
+cloud_canvas_face(b: *Batch, a: Vec3, c: Vec3, d: Vec3, e: Vec3, ink: int) {
+    quad(b.mesh, a, c, d, e, rgb(ink))
+}
+
+cloud_voxel(b: *Batch, gx: float, gy: float, gz: float, cube: float,
+    top: int, left: int, right: int, factor: float, s: float) {
+    sz = s * cube
+    pixel_x = (gx - gz) * s * 0.8
+    ground_y = (gx + gz) * s * 0.225
+    // box() scales local dimensions by b.size. The QML cube's bottom edge
+    // sits a quarter cube below its baseline.
+    x = (pixel_x + ground_y) * factor * 0.5 / 2.2
+    z = (0.0 - pixel_x + ground_y) * factor * 0.5 / 2.2
+    y = (gy * s * 0.85 - sz * 0.25) * factor / LEVEL / 2.2
+    side = sz * factor / 2.2
+    height = side / LEVEL
+    box3(b, x, y, z, side, height, side, top, left, right)
+}
+
+pick(v: *View, w: *World, x: float, y: float) -> Hit {
+    return pick_impl(v, w, x, y, true)
+}
+
+pick_surface(v: *View, w: *World, x: float, y: float) -> Hit {
+    return pick_impl(v, w, x, y, false)
+}
+
+pick_impl(v: *View, w: *World, x: float, y: float, bounds: bool) -> Hit {
+    u = (x - sx(v)) / units(v)
+    k = (y - sy(v)) / units(v)
+    batch = Batch { probe: true, block_faces: 7, ray_x: k + u * 0.5, ray_z: k - u * 0.5,
+        best: -1e9, hit: Hit { piece: null, side: 0 } }
+    timestamp = os.now_local()
+    defer heap.free(timestamp)
+    for (i = 0; i < world.count(w); i++) {
+        p = world.at(w, i)
+        if world.shown(w, p) {
+            rustle = if p.id == v.rustle_id { v.rustle } else { 0.0 }
+            piece(&batch, p, w.profile, v.time, timestamp,
+                v.wind_time, rustle, source_grid_pixels(w))
+        }
+    }
+    if bounds && batch.hit.piece == null {
+        // QML's HoverHandler and DragHandler cover the whole card Item. Use
+        // the draw-cached projected bounds when the pointer is in transparent
+        // margins; reverse order gives later cards the same visual priority.
+        for (i = world.count(w) - 1; i >= 0; i--) {
+            p = world.at(w, i)
+            if world.shown(w, p) && p.hit_valid {
+                px = (x - sx(v)) / units(v)
+                py = (y - sy(v)) / units(v)
+                if px >= p.hit_left && px <= p.hit_right &&
+                    py >= p.hit_top && py <= p.hit_bottom {
+                    return Hit { piece: p, side: 0 }
+                }
+            }
+        }
+    }
+    return batch.hit
+}
+
+pixel_colour(vary: Floats, x: float, y: float, kill: ae3d.shaderlib.Ints, out: Floats) {
+    colour = vary.data as f32[]
+    result = out.data as f32[]
+    result[0] = colour[0]
+    result[1] = colour[1]
+    result[2] = colour[2]
+    result[3] = 1.0 as f32
+}
+
+// Index block bases, including fractional positions from legacy imports.
+block_slot(x: float, y: float, z: float, mask: int) -> int {
+    a = math.floor(x * 16.0 + 0.5) as long
+    h = math.floor(y * 16.0 + 0.5) as long
+    c = math.floor(z * 16.0 + 0.5) as long
+    return ((a * 73856093 ^ h * 19349663 ^ c * 83492791) & mask) as int
+}
+
+block_index(w: *World) -> ptr[] {
+    capacity = 64
+    while capacity < world.count(w) * 2 { capacity *= 2 }
+    slots = make([]ptr, capacity)
+    for (i = 0; i < world.count(w); i++) {
+        p = world.at(w, i)
+        if !catalog.is_block(p.kind) || !world.shown(w, p) { continue }
+        at = block_slot(p.pos.x, p.bottom, p.pos.z, capacity - 1)
+        while slots[at] != null { at = (at + 1) & (capacity - 1) }
+        slots[at] = p as ptr
+    }
+    return slots
+}
+
+covered(slots: ptr[], x: float, y: float, z: float, size: float) -> bool {
+    mask = slots.len - 1
+    at = block_slot(x, y, z, mask)
+    while slots[at] != null {
+        p = slots[at] as *Piece
+        // Only cull full-face contact. Overlapping or differently scaled
+        // terrain can have visible seams and uses the normal depth test.
+        if p.size == size && p.pos.x == x && p.bottom == y && p.pos.z == z { return true }
+        at = (at + 1) & mask
+    }
+    return false
+}
+
+block_faces(slots: ptr[], p: *Piece) -> int {
+    mask = 7
+    if covered(slots, p.pos.x, p.bottom + p.size, p.pos.z, p.size) { mask ^= 1 }
+    if covered(slots, p.pos.x + p.size, p.bottom, p.pos.z, p.size) { mask ^= 2 }
+    if covered(slots, p.pos.x, p.bottom, p.pos.z + p.size, p.size) { mask ^= 4 }
+    return mask
+}
+
+draw(v: *View, w: *World) {
+    if v.width < 1 || v.height < 1 { return }
+    draw_started = 0 as long
+    if v.benchmark_timing { draw_started = os.now_monotonic_ns() }
+    // Aether's f32 vertex coordinates are rounded before rasterization.
+    // Keep a pixel of margin so the cull leaves the edge pixels intact.
+    u = units(v)
+    clip = Bounds {
+        left: (-1.0 - sx(v)) / u,
+        top: (-1.0 - sy(v)) / u,
+        right: (v.width + 1.0 - sx(v)) / u,
+        bottom: (v.height + 1.0 - sy(v)) / u,
+        valid: true
+    }
+    batch = Batch { mesh: geometry.mesh_create(), clip: clip, zoom: u,
+        accent: v.accent, foreground: v.foreground }
+    defer geometry.mesh_destroy(batch.mesh)
+    if w.profile == 2 { v.wind_time = v.time }
+    piece_count = world.count(w)
+    visible_count = 0
+    selected_count = 0
+    locked = false
+    for (i = 0; i < piece_count; i++) {
+        p = world.at(w, i)
+        if !world.shown(w, p) { continue }
+        visible_count++
+        if p.selected {
+            selected_count++
+            if p.locked { locked = true }
+        }
+    }
+    source_grid = source_grid_pixels(w)
+    z_grid = source_grid_unit(w)
+    keys = make([]float, visible_count)
+    key_at = 0
+    for (i = 0; i < piece_count; i++) {
+        p = world.at(w, i)
+        if !world.shown(w, p) { continue }
+        keys[key_at] = card_z_key(p, z_grid, i, piece_count, v, w)
+        key_at++
+    }
+    sort.floats(keys)
+    // One 24-world-unit slot per QML card gives its complete mesh and
+    // post-canvas particles a painter layer.  The CPU canvas depth range is
+    // fitted to that slot count rather than the unshifted world bounds.
+    v.depth_origin = if visible_count > 0 { (visible_count - 1) * 12.0 } else { 0.0 }
+    depth_radius = math.max_float(120.0, visible_count * 12.0 + 32.0)
+    v.depth_scale = 0.48 / depth_radius
+    timestamp = os.now_local()
+    defer heap.free(timestamp)
+    index = block_index(w)
+    for (i = 0; i < piece_count; i++) {
+        p = world.at(w, i)
+        if !world.shown(w, p) { continue }
+        key = card_z_key(p, z_grid, i, piece_count, v, w)
+        layer = sort.float_search(keys, key)
+        batch.depth_bias = layer * 24.0 - (p.pos.x + p.pos.z + p.bottom)
+        batch.block_faces = 7
+        if catalog.is_block(p.kind) && !p.selected {
+            batch.block_faces = block_faces(index, p)
+            if batch.block_faces == 0 { continue }
+        }
+        rustle = if p.id == v.rustle_id { v.rustle } else { 0.0 }
+        g_visual_scale = 1.0
+        now = os.now_monotonic_ms()
+        if p.snap_started > 0 && now >= p.snap_started && now - p.snap_started < 180 {
+            elapsed = (now - p.snap_started) / 180.0
+            t = math.clamp_float(elapsed, 0.0, 1.0)
+            c1 = 1.70158
+            ease = 1.0 + (c1 + 1.0) * (t - 1.0) * (t - 1.0) * (t - 1.0) + c1 * (t - 1.0) * (t - 1.0)
+            g_visual_scale = 1.12 - 0.12 * ease
+            g_visual_center_u = p.snap_center_u
+            g_visual_center_v = p.snap_center_v
+        }
+        piece(&batch, p, w.profile, v.time, timestamp,
+            v.wind_time, rustle, source_grid)
+        g_visual_scale = 1.0
+        cache_hit_bounds(p, batch.origin)
+    }
+    paint_started = 0 as long
+    if v.benchmark_timing {
+        paint_started = os.now_monotonic_ns()
+        v.prepare_ns = paint_started - draw_started
+    }
+    paint(v, batch.mesh, batch.effects, batch.glows)
+    if v.benchmark_timing { v.paint_ns = os.now_monotonic_ns() - paint_started }
+    if batch.effects != null { geometry.mesh_destroy(batch.effects) }
+    if batch.glows != null { geometry.mesh_destroy(batch.glows) }
+    if v.canvas != 0 {
+        v.selected_geometry = batch.bounds
+        v.selected_group = selected_count > 1
+        v.selected_locked = locked
+        draw_overlays(v, w)
+        ui.canvas_redraw(v.canvas)
+    }
+}
+
+// DesktopCard.qml's `naturalZ`, expressed in source logical pixels. Its
+// ground anchor is the scene projection of x/z/bottom; elevation, species
+// boosts and transient selection/movement priorities match the QML rules.
+card_z_key(p: *Piece, grid: float, index: int, total: int,
+    v: *View, w: *World) -> float {
+    x = p.pos.x
+    z = p.pos.z
+    bottom = p.bottom
+    elevation = p.pos.y
+    if catalog.is_animal(p.kind) {
+        from = p.from_pose
+        to = p.to_pose
+        if p.walking {
+            progress = math.clamp_float(p.progress, 0.0, 1.0)
+            eased = 2.0 * progress * progress
+            if progress >= 0.5 {
+                rest = 1.0 - progress
+                eased = 1.0 - 2.0 * rest * rest
+            }
+            source_eight = math.max_float(1.0, math.round(8.0 * w.source_ui_scale))
+            source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+            hop = 7.0 / source_grid
+            if p.kind == 10 { hop = 10.0 / source_grid }
+            x = lerp(from.cell.x, to.cell.x, eased)
+            z = lerp(from.cell.z, to.cell.z, eased)
+            bottom = lerp(from.bottom, to.bottom, eased) + math.sin(eased * PI) * hop
+            // VoxelAnimal.qml sets card elevation to the target during recovery.
+            // Ordinary neighbor hops preserve the same elevation at both ends.
+            elevation = to.cell.y
+        } else {
+            // The QML card remains at the last completed wander position while
+            // the save retains its original anchor until the player edits it.
+            x = from.cell.x
+            z = from.cell.z
+            bottom = from.bottom
+            elevation = from.cell.y
+        }
+    }
+    natural = math.round(((x + z) * 0.5 - bottom) * grid)
+    natural += elevation * math.round(grid * 2.0)
+    if catalog.is_animal(p.kind) { natural += 1000.0 }
+    if catalog.is_prop(p.kind) { natural += 200.0 }
+    if v.dragging && p.selected {
+        natural += if w.cluster_selected { 100000.0 } else { 200000.0 }
+    } else if p.walking && catalog.is_animal(p.kind) {
+        natural += 10000.0
+    } else if p.selected {
+        natural += 500.0
+    }
+    // QML preserves child declaration order when two cards have equal z.
+    return natural + index * (1.0 / (total + 1.0))
+}
+
+// Cache the full rectangular QML card Item, including its transparent margins.
+// Dimensions are converted from the original widget's Style.space units to
+// the port's world grid, then projected around the same ground anchor.
+cache_hit_bounds(p: *Piece, origin: Vec3) {
+    size = p.size
+    width = 0.0
+    height = 0.0
+    anchor = 0.5
+    if catalog.is_block(p.kind) {
+        width = 2.4 * size
+        height = 2.4 * size
+        anchor = 1.7 / 2.4
+    } else if catalog.is_tree(p.kind) {
+        width = 4.8 * (2.2 / 3.6) * size
+        height = 7.2 * (2.2 / 3.6) * size
+        anchor = 5.0 / 6.0
+    } else if catalog.is_animal(p.kind) {
+        width = (32.0 * 2.2 / 28.8) * size
+        height = width
+        anchor = 0.78
+    } else if p.kind == catalog.CLOUD {
+        width = (56.0 * 2.2 / 28.8) * size
+        height = (34.0 * 2.2 / 28.8) * size
+        anchor = 0.72
+    } else if p.kind == catalog.CLOCK {
+        width = (270.0 / 28.8) * size
+        height = (120.0 / 28.8) * size
+        anchor = 0.5
+    } else {
+        // VoxelProp.qml uses 3.6 by 4.4 voxel units at DesktopCard's
+        // default textScale of 2.2.
+        width = 2.2 * size
+        height = (4.4 * 2.2 / 3.6) * size
+        anchor = 0.75
+    }
+    center_x = origin.x - origin.z
+    center_y = (origin.x + origin.z) * 0.5 - origin.y * LEVEL + height * (0.5 - anchor)
+    if (p.kind == catalog.CLOUD || p.kind == catalog.CLOCK) && p.facing % 2 != 0 {
+        old_width = width
+        width = height
+        height = old_width
+    }
+    p.hit_left = center_x - width * 0.5
+    p.hit_right = center_x + width * 0.5
+    p.hit_top = center_y - height * 0.5
+    p.hit_bottom = center_y + height * 0.5
+    p.hit_valid = true
+}
+
+
+// QML clamps dragged cards so a small part stays on their source screen.
+// Treat the current native canvas as that screen and convert pixel correction
+// back through the same 2:1 isometric projection used for picking.
+clamp_selection(v: *View, w: *World) -> bool {
+    if v.width < 1 || v.height < 1 { return false }
+    changed = false
+    u = units(v)
+    visible = math.min_float(32.0, math.min_float(v.width, v.height) * 0.5)
+    for (i = 0; i < world.count(w); i++) {
+        p = world.at(w, i)
+        if !p.selected || !p.hit_valid { continue }
+        left = sx(v) + p.hit_left * u
+        right = sx(v) + p.hit_right * u
+        top = sy(v) + p.hit_top * u
+        bottom = sy(v) + p.hit_bottom * u
+        pixel_x = 0.0
+        pixel_y = 0.0
+        if right < visible { pixel_x = visible - right }
+        else if left > v.width - visible { pixel_x = v.width - visible - left }
+        if bottom < visible { pixel_y = visible - bottom }
+        else if top > v.height - visible { pixel_y = v.height - visible - top }
+        if pixel_x == 0.0 && pixel_y == 0.0 { continue }
+        du = pixel_x / u
+        dv = pixel_y / u
+        p.pos.x += dv + du * 0.5
+        p.pos.z += dv - du * 0.5
+        p.hit_left += du
+        p.hit_right += du
+        p.hit_top += dv
+        p.hit_bottom += dv
+        if catalog.is_animal(p.kind) {
+            p.from_pose = world.pose(p.pos, p.bottom)
+            p.to_pose = p.from_pose
+            p.walking = false
+            p.progress = 0.0
+            p.walk_step = 0.0
+            p.peck = 0.0
+            p.sitting = false
+        }
+        changed = true
+    }
+    if changed { w.revision++ }
+    return changed
+}
+
+preview(v: *View, kind: int, profile: int, inset: float = -1.0, background: int = -1,
+    progress: float = 1.0, feedback: int = 1) {
+    if v.width < 1 || v.height < 1 || kind < 0 { return }
+    batch = Batch { measure: true, block_faces: 7, zoom: units(v),
+        accent: v.accent, foreground: v.foreground }
+    timestamp = os.now_local()
+    defer heap.free(timestamp)
+    sample = Piece { kind: kind, size: 1.0 }
+    sample.animation_time = v.time
+    if profile == 2 { v.wind_time = v.time }
+    piece(&batch, &sample, profile, v.time, timestamp, v.wind_time)
+    bound = batch.bounds
+    if !bound.valid { return }
+    spacing = 20.0
+    if batch.glows != null { spacing = 32.0 }
+    if inset >= 0.0 { spacing = inset }
+    v.zoom = math.clamp_float((v.width - spacing) / (bound.right - bound.left), 1.0, 96.0)
+    vertical = math.clamp_float((v.height - spacing) / (bound.bottom - bound.top), 1.0, 96.0)
+    if vertical < v.zoom { v.zoom = vertical }
+    v.pan_x = -(bound.left + bound.right) * 0.5 * v.zoom
+    v.pan_y = -(bound.top + bound.bottom) * 0.5 * v.zoom - v.height * 0.03
+    // Panel.qml animates a changed preview from 95% scale / 35% opacity to its
+    // settled pose. Apply the same OutBack scale and OutCubic opacity to the
+    // preview geometry so the window implementation keeps that feedback.
+    t = math.clamp_float(progress, 0.0, 1.0)
+    c1 = 1.70158
+    ease = 1.0 + (c1 + 1.0) * (t - 1.0) * (t - 1.0) * (t - 1.0) +
+        c1 * (t - 1.0) * (t - 1.0)
+    if feedback == 2 { g_visual_scale = 0.94 + 0.06 * ease }
+    else { g_visual_scale = 0.95 + 0.05 * ease }
+    g_visual_center_u = (bound.left + bound.right) * 0.5
+    g_visual_center_v = (bound.top + bound.bottom) * 0.5
+    g_visual_opacity = 1.0
+    if feedback != 2 {
+        g_visual_opacity = 0.35 + 0.65 *
+            (1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+    }
+    draw = Batch { mesh: geometry.mesh_create(), block_faces: 7, zoom: units(v),
+        accent: v.accent, foreground: v.foreground }
+    defer geometry.mesh_destroy(draw.mesh)
+    piece(&draw, &sample, profile, v.time, timestamp, v.wind_time)
+    defer { if draw.effects != null { geometry.mesh_destroy(draw.effects) } }
+    defer { if draw.glows != null { geometry.mesh_destroy(draw.glows) } }
+    paint(v, draw.mesh, draw.effects, draw.glows, background)
+    g_visual_scale = 1.0
+    g_visual_opacity = 1.0
+    if v.canvas != 0 { ui.canvas_redraw(v.canvas) }
+}
+
+swatch(canvas: int, kind: int, active: bool, focused: bool, width: int, height: int) {
+    if width < 6 || height < 6 { return }
+    view = new()
+    defer dispose(view)
+    view.width = width
+    view.height = height
+    background = if active { 0x304953 } else { 0x202c33 }
+    preview(view, kind, 0, 6.0, background)
+    if view.pixels == null { return }
+    ui.canvas_clear(canvas)
+    // The canvas owns its copy after the temporary preview view is freed.
+    ui.canvas_draw_image_scaled_ptr(canvas, 0.0, 0.0, width, height, width, height,
+        cpucanvas.pixels(view.pixels), width * height * 4)
+    if active || focused {
+        ui.canvas_begin_path(canvas)
+        ui.canvas_move_to(canvas, 1.0, 1.0)
+        ui.canvas_line_to(canvas, width - 1.0, 1.0)
+        ui.canvas_line_to(canvas, width - 1.0, height - 1.0)
+        ui.canvas_line_to(canvas, 1.0, height - 1.0)
+        ui.canvas_close_path(canvas)
+        if active {
+            accent = rgb(view.accent)
+            ui.canvas_stroke(canvas, accent.x, accent.y, accent.z, 1.0, 1.5)
+        } else { ui.canvas_stroke(canvas, 0.45, 0.77, 0.99, 1.0, 1.5) }
+    }
+    ui.canvas_redraw(canvas)
+}
+
+paint(v: *View, mesh: ptr, effects: ptr, glows: ptr, background: int = -1) {
+    // Keep logical output dimensions and let ae3d retain color/depth for each
+    // configured CPU sample. This provides coverage without GPU dependencies
+    // and resolves identically across Aether UI backends. Draw blended light
+    // before the QML's later particle canvas. Headless regression views remain
+    // at one sample unless a benchmark explicitly requests the window quality.
+    rw = v.width
+    rh = v.height
+    if rw > 1000 || rh > 720 {
+        factor = math.clamp_float(1000.0 / rw, 0.0, 720.0 / rh)
+        rw = math.clamp_float(rw * factor, 1.0, 1000.0) as int
+        rh = math.clamp_float(rh * factor, 1.0, 720.0) as int
+    }
+    scale = if v.canvas != 0 || v.benchmark_scale { v.render_scale } else { 1 }
+    // Each quality level uses a depth-tested sample grid at logical viewport
+    // resolution; resolve only after all triangles so shared edges stay covered.
+    render_width = rw
+    render_height = rh
+    if v.canvas != 0 { ui.canvas_clear(v.canvas) }
+    if v.pixels == null || cpucanvas.width(v.pixels) != render_width ||
+    cpucanvas.height(v.pixels) != render_height || v.pixel_samples != scale {
+        cpucanvas.canvas_free(v.pixels)
+        v.pixels = cpucanvas.new_samples(render_width, render_height, scale)
+        v.pixel_samples = scale
+    }
+    blue = if background < 0 { triple(0.103, 0.157, 0.190) } else { rgb(background) }
+    cpucanvas.begin(v.pixels, blue.x, blue.y, blue.z, 1.0)
+    raster(v, mesh, SOLID)
+    if glows != null { raster(v, glows, GLOW) }
+    if effects != null { raster(v, effects, PARTICLE) }
+    if effects != null || glows != null {
+        // ae3d's RGB over writes fragment alpha. The composed picture goes
+        // to the window as one opaque buffer, including blended particles.
+        data = cpucanvas.pixels(v.pixels) as byte[]
+        for (i = 3; i < render_width * render_height * 4; i += 4) { data[i] = 255 as byte }
+    }
+    if v.canvas != 0 { blit(v) }
+}
+
+blit(v: *View) {
+    source_width = cpucanvas.width(v.pixels)
+    source_height = cpucanvas.height(v.pixels)
+    source = resolve(v)
+    if source == null { return }
+    ui.canvas_draw_image_scaled_borrowed_ptr(v.canvas, 0.0, 0.0, v.width, v.height,
+        source_width, source_height, source, source_width * source_height * 4)
+}
+
+// Resolve the per-pixel depth-tested sample grid. Exposed so the headless
+// benchmark times the same resolve as the window path.
+resolve(v: *View) -> ptr {
+    if v.pixels == null { return null }
+    return cpucanvas.pixels(v.pixels)
+}
+
+// Preserve the source Canvas opacity and let the CPU canvas blend it. The
+// final image is made opaque after the effects pass for window presentation.
+pixel_effect(vary: Floats, x: float, y: float, kill: ae3d.shaderlib.Ints, out: Floats) {
+    pixel_colour(vary, x, y, kill, out)
+    (out.data as f32[])[3] = (vary.data as f32[])[3]
+}
+
+pixel_glow(vary: Floats, x: float, y: float, kill: ae3d.shaderlib.Ints, out: Floats) {
+    raw = vary.data as f32[]
+    u = raw[4] as float
+    v = raw[5] as float
+    radius_sq = u * u + v * v
+    if radius_sq >= 1.0 {
+        (kill.data as int[])[0] = 1
+        return
+    }
+    fade = 1.0 - math.sqrt(radius_sq)
+    pixel_colour(vary, x, y, kill, out)
+    (out.data as f32[])[3] = ((raw[3] as float) * fade * fade) as f32
+}
+
+raster(v: *View, mesh: ptr, mode: int) {
+    // Orthographic 2:1 projection. Depth decreases towards the camera.
+    u = units(v)
+    width = v.width * 1.0
+    height = v.height * 1.0
+    center_x = sx(v)
+    center_y = sy(v)
+    depth_origin = v.depth_origin
+    depth_scale = v.depth_scale
+    vertex = | input: Floats, index: int, out: Floats | {
+        raw = input.data as f32[]
+        result = out.data as f32[]
+        x = raw[0] as float
+        y = raw[1] as float
+        z = raw[2] as float
+        result[0] = ((center_x + (x - z) * u) * 2.0 / width - 1.0) as f32
+        result[1] = ((center_y + ((x + z) * 0.5 - y * LEVEL) * u) * 2.0 / height - 1.0) as f32
+        // UV.x is unused by the CPU pair and carries the card's depth layer.
+        result[2] = math.clamp_float(0.5 -
+            (x + z + y + (raw[3] as float) - depth_origin) * depth_scale,
+            0.001, 0.999) as f32
+        result[3] = 1.0 as f32
+        result[4] = raw[5]
+        result[5] = raw[6]
+        result[6] = raw[7]
+        if mode != SOLID { result[7] = raw[8] }
+        if mode == GLOW {
+            result[8] = raw[3]
+            result[9] = raw[4]
+        }
+    }
+    pair = if mode == GLOW {
+        cpucanvas.pair(6, vertex, pixel_glow, 0)
+    } else if mode == PARTICLE {
+        cpucanvas.pair(4, vertex, pixel_effect, 0)
+    } else {
+        cpucanvas.pair_flat_rgb(vertex, 0)
+    }
+    defer cpucanvas.pair_free(pair)
+    _ = cpucanvas.draw(v.pixels, pair, mesh, false, mode == GLOW || mode == PARTICLE)
+}
+
+fingerprint(v: *View) -> (int, long) {
+    data = cpucanvas.pixels(v.pixels)
+    width = cpucanvas.width(v.pixels)
+    height = cpucanvas.height(v.pixels)
+    bytes = width * height * 4
+    hash = 2166136261 as long
+    pixels = data as byte[]
+    for (i = 0; i < bytes; i++) {
+        hash = ((hash ^ (pixels[i] as int)) * 16777619) & 0xffffffff
+    }
+    return cpucanvas.triangles_drawn(v.pixels), hash
+}
+
+outline_side(v: *View, start: float, end: float, fixed: float, horizontal: bool, group: bool) {
+    limit = if horizontal { v.width } else { v.height }
+    perpendicular = if horizontal { v.height } else { v.width }
+    if fixed < -1.0 || fixed > perpendicular + 1.0 { return }
+    dash = if group { 6.0 } else { 3.0 }
+    cycle = if group { 10.0 } else { 6.0 }
+    at = start
+    if at < -cycle { at += math.floor((-start) / cycle) * cycle }
+    finish = math.min_float(end, limit + 1.0)
+    while at < finish {
+        last = math.min_float(at + dash, finish)
+        if horizontal {
+            ui.canvas_move_to(v.canvas, at, fixed)
+            ui.canvas_line_to(v.canvas, last, fixed)
+        } else {
+            ui.canvas_move_to(v.canvas, fixed, at)
+            ui.canvas_line_to(v.canvas, fixed, last)
+        }
+        at += cycle
+    }
+}
+
+screen_bounds(v: *View, bound: Bounds, pad: float) -> Bounds {
+    u = units(v)
+    center_x = sx(v)
+    center_y = sy(v)
+    selection = Bounds { valid: bound.valid }
+    if bound.valid {
+        selection.left = center_x + bound.left * u - pad
+        selection.right = center_x + bound.right * u + pad
+        selection.top = center_y + bound.top * u - pad
+        selection.bottom = center_y + bound.bottom * u + pad
+    }
+    return selection
+}
+
+draw_outline(v: *View, widgets: *Controls, outline: Bounds, controls: Bounds,
+    group: bool, enabled: bool, animal: bool, opacity: float) {
+    if outline.valid && opacity > 0.0 {
+        ui.canvas_begin_path(v.canvas)
+        outline_side(v, outline.left, outline.right, outline.top, true, group)
+        outline_side(v, outline.left, outline.right, outline.bottom, true, group)
+        outline_side(v, outline.top, outline.bottom, outline.left, false, group)
+        outline_side(v, outline.top, outline.bottom, outline.right, false, group)
+        accent = rgb(v.accent)
+        alpha = if group { 0.75 } else { 1.0 }
+        ui.canvas_stroke(v.canvas, accent.x, accent.y, accent.z, alpha * opacity, 2.0)
+    }
+    handles.draw(widgets, v.canvas, v.width, v.height,
+        controls.left, controls.top, controls.right, controls.bottom,
+        controls.valid && enabled, group, animal, v.accent, v.foreground, opacity)
+}
+
+inside_bounds(bounds: Bounds, x: float, y: float, margin: float) -> bool {
+    return bounds.valid && x >= bounds.left - margin && x <= bounds.right + margin &&
+    y >= bounds.top - margin && y <= bounds.bottom + margin
+}
+
+on_border(bounds: Bounds, x: float, y: float) -> bool {
+    if !inside_bounds(bounds, x, y, 6.0) { return false }
+    return math.abs_float(x - bounds.left) < 6.0 || math.abs_float(x - bounds.right) < 6.0 ||
+    math.abs_float(y - bounds.top) < 6.0 || math.abs_float(y - bounds.bottom) < 6.0
+}
+
+on_frame_band(frame: Bounds, inner: Bounds, x: float, y: float) -> bool {
+    return frame.valid && inner.valid && inside_bounds(frame, x, y, 0.0) &&
+        (x < inner.left || x > inner.right || y < inner.top || y > inner.bottom)
+}
+
+over_hover(v: *View, x: float, y: float) -> bool {
+    return handles.hit(&v.hover_controls, x, y) >= 0 || handles.hit(&v.island_controls, x, y) >= 0 ||
+    inside_bounds(v.hover_bounds, x, y, 5.0) || on_border(v.island_bounds, x, y)
+}
+
+update_control_hover(v: *View, w: *World, x: float, y: float) {
+    changed = handles.set_hover(&v.controls, x, y)
+    changed = handles.set_hover(&v.hover_controls, x, y) || changed
+    changed = handles.set_hover(&v.island_controls, x, y) || changed
+    if changed && v.canvas != 0 && v.pixels != null {
+        ui.canvas_clear(v.canvas)
+        blit(v)
+        draw_overlays(v, w)
+        ui.canvas_redraw(v.canvas)
+    }
+}
+
+set_control_pressed(v: *View, w: *World, action_id: int, x: float, y: float, held: bool) {
+    changed = handles.set_pressed(&v.controls, action_id, x, y, held)
+    changed = handles.set_pressed(&v.hover_controls, action_id, x, y, held) || changed
+    changed = handles.set_pressed(&v.island_controls, action_id, x, y, held) || changed
+    if changed && v.canvas != 0 && v.pixels != null {
+        ui.canvas_clear(v.canvas)
+        blit(v)
+        draw_overlays(v, w)
+        ui.canvas_redraw(v.canvas)
+    }
+}
+
+controls_animating(v: *View) -> bool {
+    return handles.animating(&v.controls) || handles.animating(&v.hover_controls) ||
+        handles.animating(&v.island_controls)
+}
+
+measure_piece(v: *View, w: *World, part: *Piece) -> Bounds {
+    batch = Batch { measure: true, block_faces: 7 }
+    piece(&batch, part, w.profile, v.time, null,
+        v.wind_time, 0.0, source_grid_pixels(w))
+    return batch.bounds
+}
+
+snap_active(w: *World, now: long) -> bool {
+    for (i = 0; i < world.count(w); i++) {
+        part = world.at(w, i)
+        if part.snap_started > 0 && now >= part.snap_started && now - part.snap_started < 180 { return true }
+    }
+    return false
+}
+
+snap_bounce(v: *View, w: *World, id: string) {
+    part = world.find_piece(w, id)
+    if part == null { return }
+    origin = triple(part.pos.x, part.bottom, part.pos.z)
+    if catalog.is_animal(part.kind) {
+        origin = triple(part.from_pose.cell.x, part.from_pose.bottom, part.from_pose.cell.z)
+    }
+    cache_hit_bounds(part, origin)
+    if !part.hit_valid { return }
+    part.snap_started = os.now_monotonic_ms()
+    part.snap_center_u = (part.hit_left + part.hit_right) * 0.5
+    part.snap_center_v = (part.hit_top + part.hit_bottom) * 0.5
+}
+
+refresh_island(v: *View, w: *World, anchor: *Piece) {
+    id = if anchor == null { "" } else { anchor.id }
+    if id == v.island_id && w.revision == v.island_revision { return }
+    if v.island_pieces != null { list.free(v.island_pieces) }
+    v.island_id = id
+    v.island_revision = w.revision
+    v.island_pieces = null
+    v.island_geometry = Bounds {}
+    if anchor == null { return }
+    members = world.island(w, anchor)
+    v.island_pieces = members
+    // DesktopWidget.qml keeps its dotted cluster frame and action row for a
+    // one-card cluster too. Preserve that frame as well as the per-card
+    // controls so single cards retain the same border drag target and actions.
+    if list.size(members) < 1 { return }
+    batch = Batch { measure: true, block_faces: 7 }
+    for (i = 0; i < list.size(members); i++) {
+        part = list.get_raw(members, i) as *Piece
+        piece(&batch, part, 0, 0.0, null, v.wind_time, 0.0, source_grid_pixels(w))
+    }
+    v.island_geometry = batch.bounds
+}
+
+draw_overlays(v: *View, w: *World) {
+    available = !v.placing && !v.dragging
+    hovered = world.find_piece(w, v.hover_id)
+    island_anchor = null as *Piece
+    if available && !v.selected_group {
+        island_anchor = hovered
+        if island_anchor == null { island_anchor = w.anchor }
+    }
+    refresh_island(v, w, island_anchor)
+    v.island_bounds = screen_bounds(v, v.island_geometry, 34.0)
+    draw_outline(v, &v.island_controls, v.island_bounds, v.island_bounds,
+        true, available, false, 1.0)
+    v.selection = screen_bounds(v, v.selected_geometry, 8.0)
+    selected_outline = screen_bounds(v, v.selected_geometry, if v.selected_group { 26.0 } else { 4.0 })
+    v.selection_frame = if v.selected_group { selected_outline } else { Bounds {} }
+    v.selection_inner = if v.selected_group { screen_bounds(v, v.selected_geometry, 0.0) } else { Bounds {} }
+    animal = w.anchor != null && catalog.is_animal(w.anchor.kind)
+    draw_outline(v, &v.controls, selected_outline, v.selection, v.selected_group,
+        available && (v.selected_group || !v.selected_locked), animal, 1.0)
+    show_hover = available && hovered != null && !hovered.selected && !hovered.locked
+    if show_hover {
+        measured = measure_piece(v, w, hovered)
+        v.hover_bounds = screen_bounds(v, measured, 8.0)
+        v.hover_outline = screen_bounds(v, measured, 4.0)
+        v.hover_animal = catalog.is_animal(hovered.kind)
+    }
+    hover_opacity(v, show_hover)
+    draw_outline(v, &v.hover_controls, v.hover_outline, v.hover_bounds, false,
+        show_hover || v.hover_fading, v.hover_animal, v.hover_opacity)
+    if !show_hover && !v.hover_fading {
+        v.hover_bounds = Bounds {}
+        v.hover_outline = Bounds {}
+        v.hover_animal = false
+    }
+}
+
+hover_opacity(v: *View, show: bool) {
+    target = if show { 1.0 } else { 0.0 }
+    if target != v.hover_to {
+        v.hover_from = v.hover_opacity
+        v.hover_to = target
+        v.hover_started = os.now_monotonic_ms()
+        v.hover_fading = true
+    }
+    if v.hover_fading {
+        t = math.clamp_float((os.now_monotonic_ms() - v.hover_started) / 120.0, 0.0, 1.0)
+        v.hover_opacity = v.hover_from + (v.hover_to - v.hover_from) * t
+        if t >= 1.0 { v.hover_fading = false; v.hover_opacity = v.hover_to }
+    } else {
+        v.hover_opacity = v.hover_to
+    }
+}
+
+hover_animating(v: *View) -> bool { return v.hover_fading }
+
+set_hover(v: *View, w: *World, hovered: *Piece) {
+    id = if hovered == null { "" } else { hovered.id }
+    if id == v.hover_id { return }
+    v.hover_id = id
+    if v.canvas == 0 || v.pixels == null { return }
+    ui.canvas_clear(v.canvas)
+    blit(v)
+    draw_overlays(v, w)
+    ui.canvas_redraw(v.canvas)
+}

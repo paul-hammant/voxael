@@ -1,0 +1,91 @@
+name: macOS AppKit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appkit:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
+      AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
+      AE3D_REV: d8c3ef5c240d802bbbab6b9275d80b6fe0ed5e58
+      AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+      REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the tested Aether libraries
+        run: |
+          mkdir -p "$RUNNER_TEMP/voxel-deps"
+          git clone https://github.com/aether-lang-dev/aether-ui.git "$RUNNER_TEMP/voxel-deps/aether-ui"
+          git -C "$RUNNER_TEMP/voxel-deps/aether-ui" checkout --detach "$AETHER_UI_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$RUNNER_TEMP/voxel-deps/ae3d"
+          git -C "$RUNNER_TEMP/voxel-deps/ae3d" checkout --detach "$AE3D_REV"
+          git -C "$RUNNER_TEMP/voxel-deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch"
+          git -C "$RUNNER_TEMP/voxel-deps/ae3d" apply "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch"
+          git -C "$RUNNER_TEMP/voxel-deps/ae3d" submodule update --init --depth 1 deps/aephysics
+          test "$(git -C "$RUNNER_TEMP/voxel-deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
+          git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$RUNNER_TEMP/voxel-deps/rexxae"
+          git -C "$RUNNER_TEMP/voxel-deps/rexxae" checkout --detach "$REXXAE_REV"
+
+      - name: Install Aether 0.979.0
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/aether-lang-dev/aether/$AETHER_REV/get.sh" \
+            -o "$RUNNER_TEMP/get-aether.sh"
+          PREFIX="$RUNNER_TEMP/aether" sh "$RUNNER_TEMP/get-aether.sh" v0.979.0
+          echo "AETHER_AE=$RUNNER_TEMP/aether/bin/ae" >> "$GITHUB_ENV"
+          echo "AETHER_UI_ROOT=$RUNNER_TEMP/voxel-deps/aether-ui" >> "$GITHUB_ENV"
+          echo "AE3D_ROOT=$RUNNER_TEMP/voxel-deps/ae3d" >> "$GITHUB_ENV"
+          echo "REXXAE_ROOT=$RUNNER_TEMP/voxel-deps/rexxae" >> "$GITHUB_ENV"
+          echo "AETHER_CACHE_DIR=$RUNNER_TEMP/aether-cache" >> "$GITHUB_ENV"
+
+      - name: Build the AppKit application and driver binary
+        run: |
+          ./build.sh
+          AETHER_UI_WITH_DRIVER=1 ./build.sh
+
+      - name: Install visual test dependency
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow for rendered-frame assertions
+        run: python3 -m pip install Pillow
+
+      - name: Run AetherUiDriver gameplay suite on AppKit
+        run: |
+          python3 tests/ui-driver.py build/voxel-test
+          python3 tests/native-window.py build/voxel-test
+          python3 tests/legacy-autodiscovery.py
+          python3 tests/theme-appearance.py
+
+      - name: Run rendered palette, animation, and clock regressions on AppKit
+        run: |
+          python3 tests/block-visual.py
+          python3 tests/animation-visual.py
+          python3 tests/clock-visual.py
+
+      - name: Run the platform-independent world and gameplay regression
+        run: |
+          "$AETHER_AE" build tests/world.ae --quick -o build/test-world
+          VOXEL_WORLD= XDG_STATE_HOME= ./build/test-world "$RUNNER_TEMP/voxel-world.json"
+
+      - name: Check the QML picker catalog
+        run: |
+          python3 tests/catalog-parity.py
+          python3 tests/cloud-parity.py
+          python3 tests/command-client.py
+
+      - name: Build and run RexxAE gameplay scripts on macOS
+        run: |
+          ./build-script.sh
+          python3 tests/script-world.py

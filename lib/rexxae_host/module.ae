@@ -1,0 +1,38 @@
+// Windows runner adapter: the RexxAE engine lives in its own DLL/runtime.
+// The C bridge resolves the public C ABI and keeps all context allocation,
+// stepping and teardown inside that DLL.
+exports(rexxae_create, rexxae_destroy, rexxae_step, rexxae_reply_value,
+    rexxae_text, rexxae_address, rexxae_error, rexxae_line,
+    rexxae_exit_code, rexxae_register_function, rexxae_function,
+    rexxae_arguments_json)
+
+extern voxel_rexxae_create(source: string) -> ptr
+extern voxel_rexxae_destroy(ctx: ptr)
+extern voxel_rexxae_step(ctx: ptr, budget: int) -> int
+extern voxel_rexxae_reply_value(ctx: ptr, value: string, error: string) -> int
+extern voxel_rexxae_text(ctx: ptr) -> ptr
+extern voxel_rexxae_address(ctx: ptr) -> ptr
+extern voxel_rexxae_error(ctx: ptr) -> ptr
+extern voxel_rexxae_line(ctx: ptr) -> int
+extern voxel_rexxae_exit_code(ctx: ptr) -> int
+extern voxel_rexxae_register_function(ctx: ptr, name: string,
+    minimum: int, maximum: int) -> int
+extern voxel_rexxae_function(ctx: ptr) -> ptr
+extern voxel_rexxae_arguments_json(ctx: ptr) -> ptr
+
+rexxae_create(source: string) -> ptr { return voxel_rexxae_create(source) }
+rexxae_destroy(ctx: ptr) { voxel_rexxae_destroy(ctx) }
+rexxae_step(ctx: ptr, budget: int) -> int { return voxel_rexxae_step(ctx, budget) }
+rexxae_reply_value(ctx: ptr, value: string, error: string) -> int {
+    return voxel_rexxae_reply_value(ctx, value, error)
+}
+rexxae_text(ctx: ptr) -> ptr { return voxel_rexxae_text(ctx) }
+rexxae_address(ctx: ptr) -> ptr { return voxel_rexxae_address(ctx) }
+rexxae_error(ctx: ptr) -> ptr { return voxel_rexxae_error(ctx) }
+rexxae_line(ctx: ptr) -> int { return voxel_rexxae_line(ctx) }
+rexxae_exit_code(ctx: ptr) -> int { return voxel_rexxae_exit_code(ctx) }
+rexxae_register_function(ctx: ptr, name: string, minimum: int, maximum: int) -> int {
+    return voxel_rexxae_register_function(ctx, name, minimum, maximum)
+}
+rexxae_function(ctx: ptr) -> ptr { return voxel_rexxae_function(ctx) }
+rexxae_arguments_json(ctx: ptr) -> ptr { return voxel_rexxae_arguments_json(ctx) }

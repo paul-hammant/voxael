@@ -1,0 +1,168 @@
+diff --git a/src/ae3d/cpucanvas/module.ae b/src/ae3d/cpucanvas/module.ae
+index 0f7a82d..5b3a3b0 100644
+--- a/src/ae3d/cpucanvas/module.ae
++++ b/src/ae3d/cpucanvas/module.ae
+@@ -30,9 +30,9 @@
+ import std.lanes
+ import ae3d.shaderlib (Floats, floats_of, Ints, ints_of, vec2, vec3, vec4, mat4, Texture, mat4_floats, m4_at)
+ import ae3d.jobs
+-import ae3d.geometry (GeoMesh, VERTEX_FLOATS)
++import ae3d.geometry (GeoMesh, VERTEX_FLOATS, SKIN_FLOATS, STREAM_COLOUR)
+ 
+-exports (CpuCanvas, CpuPair, new, canvas_free, begin, draw, pixels, width, height, pair, pair_free, last_error, triangles_drawn,
++exports (CpuCanvas, CpuPair, new, canvas_free, begin, draw, pixels, width, height, pair, pair_flat_rgb, pair_mesh_color, pair_mesh_flat_rgb, pair_free, last_error, triangles_drawn,
+          lens, v2, v3, v4, mat4_cell, texture_cell)
+ 
+ extern calloc(count: long, size: long) -> ptr
+@@ -51,6 +51,8 @@ struct CpuPair {
+     vertex: ptr         // boxed |src: Floats, index: int, out: Floats|
+     pixel: ptr          // boxed |vary: Floats, x: float, y: float, kill: Ints, out: Floats|
+     hash: long
++    flat_rgb: bool
++    mesh_rgb: bool
+ }
+ 
+ struct CpuCanvas {
+@@ -111,6 +113,36 @@ pair(vary: int, vertex: @keep fn, pixel: @keep fn, hash: long) -> *CpuPair {
+     p.vertex = box_closure(vertex)
+     p.pixel = box_closure(pixel)
+     p.hash = hash
++    p.flat_rgb = false
++    p.mesh_rgb = false
++    return p
++}
++
++flat_rgb_noop(vary: Floats, x: float, y: float, kill: Ints, out: Floats) { }
++
++// A constant RGB face shader: its three varyings are equal at each triangle's
++// vertices, so rasterization can write that color without per-pixel shader work.
++pair_flat_rgb(vertex: @keep fn, hash: long) -> *CpuPair {
++    p = pair(3, vertex, flat_rgb_noop, hash)
++    p.flat_rgb = true
++    return p
++}
++
++// The same pair shape, but put the mesh's packed STREAM_COLOUR RGB in the
++// three varyings after the vertex callback. The callback still writes clip
++// position and any later varyings (for example opacity or particle UVs).
++pair_mesh_color(vary: int, vertex: @keep fn, pixel: @keep fn, hash: long) -> *CpuPair {
++    if vary < 3 { g_error = "pair_mesh_color needs three RGB varyings"; return null }
++    p = pair(vary, vertex, pixel, hash)
++    p.mesh_rgb = true
++    return p
++}
++
++// Constant per-face mesh colors can skip per-pixel interpolation and the
++// pixel closure, as pair_flat_rgb does for colors carried by the callback.
++pair_mesh_flat_rgb(vertex: @keep fn, hash: long) -> *CpuPair {
++    p = pair_mesh_color(3, vertex, flat_rgb_noop, hash)
++    if p != null { p.flat_rgb = true }
+     return p
+ }
+ 
+@@ -196,6 +228,7 @@ struct Draw {
+     tris: ptr           // f32: 3 * (SV + vary) a screen triangle
+     count: int          // screen triangles
+     over: bool
++    colors: ptr         // the mesh's second stream, for pair_mesh_color
+     scratch: ptr        // f32: per worker, vary + 4 + 1 floats
+     kills: ptr          // i32: per worker, one
+ }
+@@ -208,6 +241,19 @@ fn vertex_block(start: int, end: int, worker: int, context: ptr) {
+         src = floats_of(d.verts + ((i * VERTEX_FLOATS * 4) as long), VERTEX_FLOATS)
+         out = floats_of(d.clip + ((i * d.stride * 4) as long), d.stride)
+         call(vertex, src, i, out)
++        if d.p.mesh_rgb {
++            result = out.data as f32[]
++            if d.colors == null {
++                result[4] = 1.0 as f32
++                result[5] = 1.0 as f32
++                result[6] = 1.0 as f32
++            } else {
++                word = (d.colors as int[])[i * SKIN_FLOATS + STREAM_COLOUR]
++                result[4] = ((word & 255) as float / 255.0) as f32
++                result[5] = (((word >> 8) & 255) as float / 255.0) as f32
++                result[6] = (((word >> 16) & 255) as float / 255.0) as f32
++            }
++        }
+         i = i + 1
+     }
+ }
+@@ -451,34 +497,42 @@ fn rows_block(start: int, end: int, worker: int, context: ptr) {
+                         z = ((b0 * (tris[i0 + 2] as float) + b1 * (tris[i1 + 2] as float) + b2 * (tris[i2 + 2] as float)) as f32) as float
+                         at_px = row * c.w + col
+                         if z >= 0.0 && z <= 1.0 && z <= (zb[at_px] as float) {
+-                            iw = b0 * (tris[i0 + 3] as float) + b1 * (tris[i1 + 3] as float) + b2 * (tris[i2 + 3] as float)
+-                            k = 0
+-                            while k < d.p.vary {
+-                                v = b0 * (tris[i0 + SV + k] as float) + b1 * (tris[i1 + SV + k] as float) + b2 * (tris[i2 + SV + k] as float)
+-                                vs[k] = (v / iw) as f32
+-                                k = k + 1
+-                            }
+-                            killed[0] = 0
+-                            call(pixel, vary, pxc, py, kill, out)
+-                            if killed[0] == 0 {
+-                                o = at_px * 4
+-                                a = rgba[3] as float
+-                                if d.over {
+-                                    if a < 0.0 { a = 0.0 }
+-                                    if a > 1.0 { a = 1.0 }
+-                                    k = 0
+-                                    while k < 3 {
+-                                        dst = (px[o + k] as int) / 255.0
+-                                        px[o + k] = unorm((rgba[k] as float) * a + dst * (1.0 - a)) as byte
+-                                        k = k + 1
++                            o = at_px * 4
++                            if d.p.flat_rgb {
++                                px[o] = unorm(tris[i0 + SV] as float) as byte
++                                px[o + 1] = unorm(tris[i0 + SV + 1] as float) as byte
++                                px[o + 2] = unorm(tris[i0 + SV + 2] as float) as byte
++                                px[o + 3] = 255 as byte
++                                zb[at_px] = z as f32
++                            } else {
++                                iw = b0 * (tris[i0 + 3] as float) + b1 * (tris[i1 + 3] as float) + b2 * (tris[i2 + 3] as float)
++                                k = 0
++                                while k < d.p.vary {
++                                    v = b0 * (tris[i0 + SV + k] as float) + b1 * (tris[i1 + SV + k] as float) + b2 * (tris[i2 + SV + k] as float)
++                                    vs[k] = (v / iw) as f32
++                                    k = k + 1
++                                }
++                                killed[0] = 0
++                                call(pixel, vary, pxc, py, kill, out)
++                                if killed[0] == 0 {
++                                    a = rgba[3] as float
++                                    if d.over {
++                                        if a < 0.0 { a = 0.0 }
++                                        if a > 1.0 { a = 1.0 }
++                                        k = 0
++                                        while k < 3 {
++                                            dst = (px[o + k] as int) / 255.0
++                                            px[o + k] = unorm((rgba[k] as float) * a + dst * (1.0 - a)) as byte
++                                            k = k + 1
++                                        }
++                                    } else {
++                                        px[o] = unorm(rgba[0] as float) as byte
++                                        px[o + 1] = unorm(rgba[1] as float) as byte
++                                        px[o + 2] = unorm(rgba[2] as float) as byte
+                                     }
+-                                } else {
+-                                    px[o] = unorm(rgba[0] as float) as byte
+-                                    px[o + 1] = unorm(rgba[1] as float) as byte
+-                                    px[o + 2] = unorm(rgba[2] as float) as byte
++                                    px[o + 3] = unorm(rgba[3] as float) as byte
++                                    zb[at_px] = z as f32
+                                 }
+-                                px[o + 3] = unorm(rgba[3] as float) as byte
+-                                zb[at_px] = z as f32
+                             }
+                         }
+                     }
+@@ -508,7 +562,7 @@ draw(c: *CpuCanvas, p: *CpuPair, mesh: ptr, cull: bool, over: bool) -> bool {
+     }
+     m = mesh as *GeoMesh
+     if m.vertex_count <= 0 || m.index_count < 3 { return true }
+-    d = Draw { c: c, p: p, verts: m.vertices, clip: null, stride: 4 + p.vary, tris: null, count: 0, over: over,
++    d = Draw { c: c, p: p, verts: m.vertices, clip: null, stride: 4 + p.vary, tris: null, count: 0, over: over, colors: m.skin,
+                scratch: null, kills: null }
+     d.clip = calloc((m.vertex_count * d.stride) as long, 4)
+     jobs.parallel_for(vertex_block, m.vertex_count, 256, (&d) as ptr)

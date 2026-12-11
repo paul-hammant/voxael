@@ -1,0 +1,565 @@
+// Display-free ae3d checks for clicked-tree rustle and chicken-peck meshes.
+import std.math
+import ae3d.cpucanvas
+import ae3d.geometry
+import ae3d.shaderlib (Floats, Ints)
+import world
+import world(World)
+import diorama
+import diorama(View)
+import diorama(card_z_key)
+import diorama(projected_stroke_fraction)
+import wildlife
+
+expect(ok: bool, detail: string) {
+    if !ok { panic(detail) }
+}
+
+cpu_vertex(src: Floats, index: int, out: Floats) {
+    input = src.data as f32[]
+    result = out.data as f32[]
+    result[0] = input[0]
+    result[1] = input[1]
+    result[2] = input[2]
+    result[3] = 1.0 as f32
+}
+
+cpu_vertex_red(src: Floats, index: int, out: Floats) {
+    cpu_vertex(src, index, out)
+    result = out.data as f32[]
+    result[4] = 1.0 as f32
+    result[5] = 0.0 as f32
+    result[6] = 0.0 as f32
+}
+
+cpu_rgb(vary: Floats, x: float, y: float, kill: Ints, out: Floats) {
+    input = vary.data as f32[]
+    result = out.data as f32[]
+    result[0] = input[0]
+    result[1] = input[1]
+    result[2] = input[2]
+    result[3] = 1.0 as f32
+}
+
+cpu_color_stream() {
+    mesh = geometry.mesh_create()
+    defer geometry.mesh_destroy(mesh)
+    a = geometry.mesh_push_vertex(mesh, -0.8, -0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    b = geometry.mesh_push_vertex(mesh, 0.8, -0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    c = geometry.mesh_push_vertex(mesh, 0.0, 0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    _ = geometry.mesh_set_color(mesh, a, 1.0, 0.0, 0.0, 1.0)
+    _ = geometry.mesh_set_color(mesh, b, 0.0, 1.0, 0.0, 1.0)
+    _ = geometry.mesh_set_color(mesh, c, 0.0, 0.0, 1.0, 1.0)
+    _ = geometry.mesh_push_index(mesh, a)
+    _ = geometry.mesh_push_index(mesh, b)
+    _ = geometry.mesh_push_index(mesh, c)
+    canvas = cpucanvas.new(32, 32)
+    defer cpucanvas.canvas_free(canvas)
+    cpucanvas.begin(canvas, 0.0, 0.0, 0.0, 1.0)
+    pair = cpucanvas.pair_mesh_color(3, cpu_vertex, cpu_rgb, 0)
+    defer cpucanvas.pair_free(pair)
+    expect(cpucanvas.draw(canvas, pair, mesh, false, false),
+        "CPU canvas accepts the mesh's packed vertex-color stream")
+    pixels = cpucanvas.pixels(canvas) as byte[]
+    at = (16 * 32 + 16) * 4
+    red = pixels[at] as int
+    green = pixels[at + 1] as int
+    blue = pixels[at + 2] as int
+    expect(red > 35 && green > 35 && blue > 35 && red + green + blue > 210,
+        "CPU canvas perspective-interpolates the mesh's per-vertex RGB stream")
+
+    plain = geometry.mesh_create()
+    defer geometry.mesh_destroy(plain)
+    pa = geometry.mesh_push_vertex(plain, -0.8, -0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    pb = geometry.mesh_push_vertex(plain, 0.8, -0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    pc = geometry.mesh_push_vertex(plain, 0.0, 0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    _ = geometry.mesh_push_index(plain, pa)
+    _ = geometry.mesh_push_index(plain, pb)
+    _ = geometry.mesh_push_index(plain, pc)
+    cpucanvas.begin(canvas, 0.0, 0.0, 0.0, 1.0)
+    flat = cpucanvas.pair_mesh_flat_rgb(cpu_vertex, 0)
+    defer cpucanvas.pair_free(flat)
+    expect(cpucanvas.draw(canvas, flat, plain, false, false),
+        "CPU canvas accepts meshes without an allocated color stream")
+    pixels = cpucanvas.pixels(canvas) as byte[]
+    expect(pixels[at] as int == 255 && pixels[at + 1] as int == 255 &&
+        pixels[at + 2] as int == 255,
+        "a mesh without vertex colors renders white, matching ae3d's GPU default")
+}
+
+cpu_sample_coverage() {
+    mesh = geometry.mesh_create()
+    defer geometry.mesh_destroy(mesh)
+    // A 3x3-pixel square. Its shared diagonal splits the center pixel between
+    // two triangles, while its left edge cuts the neighboring pixel in half.
+    a = geometry.mesh_push_vertex(mesh, -0.375, -0.375, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    b = geometry.mesh_push_vertex(mesh, 0.375, -0.375, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    c = geometry.mesh_push_vertex(mesh, 0.375, 0.375, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    d = geometry.mesh_push_vertex(mesh, -0.375, 0.375, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    _ = geometry.mesh_push_index(mesh, a)
+    _ = geometry.mesh_push_index(mesh, b)
+    _ = geometry.mesh_push_index(mesh, c)
+    _ = geometry.mesh_push_index(mesh, a)
+    _ = geometry.mesh_push_index(mesh, c)
+    _ = geometry.mesh_push_index(mesh, d)
+
+    canvas = cpucanvas.new_samples(8, 8, 2)
+    defer cpucanvas.canvas_free(canvas)
+    cpucanvas.begin(canvas, 0.0, 0.0, 0.0, 1.0)
+    pair = cpucanvas.pair(3, cpu_vertex_red, cpu_rgb, 0)
+    defer cpucanvas.pair_free(pair)
+    expect(cpucanvas.draw(canvas, pair, mesh, false, false),
+        "CPU canvas draws a two-triangle surface into a 2x2 sample grid")
+    pixels = cpucanvas.pixels(canvas) as byte[]
+    edge = (3 * 8 + 2) * 4
+    inside = (3 * 8 + 3) * 4
+    outside = (3 * 8 + 1) * 4
+    expect((pixels[edge] as int) >= 127 && (pixels[edge] as int) <= 128,
+        "sample resolve gives a half-covered silhouette pixel half intensity")
+    expect(pixels[inside] as int == 255,
+        "adjacent triangles cover their shared diagonal without an antialias seam")
+    expect(pixels[outside] as int == 0,
+        "sample resolve leaves pixels outside the mesh at the background color")
+}
+
+colour_pixels(view: *View, r: int, g: int, b: int) -> int {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    count = 0
+    for (i = 0; i < view.width * view.height * 4; i += 4) {
+        if (pixels[i] as int) == r && (pixels[i + 1] as int) == g &&
+        (pixels[i + 2] as int) == b { count++ }
+    }
+    return count
+}
+
+pixel_colour(view: *View, x: int, y: int) -> int {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    at = (y * view.width + x) * 4
+    return ((pixels[at] as int) << 16) |
+        ((pixels[at + 1] as int) << 8) | (pixels[at + 2] as int)
+}
+
+colour_pixels_near(view: *View, r: int, g: int, b: int, tolerance: int) -> int {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    width = cpucanvas.width(view.pixels)
+    height = cpucanvas.height(view.pixels)
+    count = 0
+    for (i = 0; i < width * height * 4; i += 4) {
+        dr = (pixels[i] as int) - r
+        dg = (pixels[i + 1] as int) - g
+        db = (pixels[i + 2] as int) - b
+        if dr < 0 { dr = 0 - dr }
+        if dg < 0 { dg = 0 - dg }
+        if db < 0 { db = 0 - db }
+        if dr <= tolerance && dg <= tolerance && db <= tolerance { count++ }
+    }
+    return count
+}
+
+box_outline_width_regression() {
+    // Test the same projected-face calculation used by props and trees. A
+    // face's inradius scales with Piece.size; dividing the half stroke by
+    // zoom and that inradius must preserve a 0.3 px prop stroke and a 0.4 px
+    // tree stroke over the scale and zoom combinations used by the UI.
+    face_inradius = 0.6
+    for (stroke_index = 0; stroke_index < 2; stroke_index++) {
+        stroke_px = if stroke_index == 0 { 0.6 } else { 0.8 }
+        reference = projected_stroke_fraction(12.0, face_inradius, stroke_px) *
+            (12.0 * face_inradius)
+        expect(math.abs_float(reference - stroke_px * 0.5) < 0.000001,
+            "generic box face strip matches the QML half-stroke at reference zoom")
+        for (scale_index = 0; scale_index < 3; scale_index++) {
+            scale = if scale_index == 0 { 0.6 / 3.6 } else if scale_index == 1 { 1.0 } else { 5.0 / 3.6 }
+            for (zoom_index = 0; zoom_index < 2; zoom_index++) {
+                zoom = if zoom_index == 0 { 12.0 } else { 40.0 }
+                nearest = face_inradius * scale
+                fraction = projected_stroke_fraction(zoom, nearest, stroke_px)
+                projected = fraction * zoom * nearest
+                expect(math.abs_float(projected - stroke_px * 0.5) < 0.000001,
+                    "generic box stroke remains fixed-width across zoom and Piece.size")
+            }
+        }
+    }
+}
+
+colour_centroid_y(view: *View, r: int, g: int, b: int) -> float {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    total = 0.0
+    count = 0
+    for (y = 0; y < view.height; y++) {
+        for (x = 0; x < view.width; x++) {
+            i = (y * view.width + x) * 4
+            if (pixels[i] as int) == r && (pixels[i + 1] as int) == g &&
+                (pixels[i + 2] as int) == b {
+                total += y
+                count++
+            }
+        }
+    }
+    if count == 0 { return -1.0 }
+    return total / count
+}
+
+colour_pixels_in_block_top(view: *View, inks: int[]) -> int {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    count = 0
+    centre_x = view.width * 0.5
+    centre_y = view.height * 0.53 - view.zoom
+    for (y = 0; y < view.height; y++) {
+        for (x = 0; x < view.width; x++) {
+            dx = math.abs_float(x + 0.5 - centre_x) / view.zoom
+            dy = math.abs_float(y + 0.5 - centre_y) / (view.zoom * 0.5)
+            if dx + dy > 1.0 { continue }
+            at = (y * view.width + x) * 4
+            colour = ((pixels[at] as int) << 16) |
+                ((pixels[at + 1] as int) << 8) | (pixels[at + 2] as int)
+            for (i = 0; i < inks.len; i++) {
+                if colour == inks[i] { count++; break }
+            }
+        }
+    }
+    return count
+}
+
+grass_outline_pixels(view: *View) -> float {
+    pixels = cpucanvas.pixels(view.pixels) as byte[]
+    width = cpucanvas.width(view.pixels)
+    height = cpucanvas.height(view.pixels)
+    covered = 0.0
+    // Estimate the outline's coverage from the grass top's QML fill (197 green)
+    // and its 0.75-shaded outline (148 green). This counts partial samples
+    // proportionally instead of dropping antialiased edge pixels.
+    for (i = 0; i < width * height; i++) {
+        at = i * 4
+        red = pixels[at] as int
+        green = pixels[at + 1] as int
+        blue = pixels[at + 2] as int
+        if red >= 20 && red <= 38 && green >= 145 && green <= 200 &&
+            blue >= 65 && blue <= 100 {
+            coverage = (197.0 - green) / 49.0
+            if coverage < 0.0 { coverage = 0.0 }
+            if coverage > 1.0 { coverage = 1.0 }
+            covered += coverage
+        }
+    }
+    return covered
+}
+
+main() {
+    cpu_color_stream()
+    cpu_sample_coverage()
+    box_outline_width_regression()
+    selection_world = world.new()
+    defer world.dispose(selection_world)
+    selected_block = world.add(selection_world, 1, world.cell(0.0, 0, 0.0))
+    selection_view = diorama.new()
+    defer diorama.dispose(selection_view)
+    selection_view.width = 360
+    selection_view.height = 280
+    diorama.draw(selection_view, selection_world)
+    _, block_frame = diorama.fingerprint(selection_view)
+    selected_block.selected = true
+    diorama.draw(selection_view, selection_world)
+    _, selected_block_frame = diorama.fingerprint(selection_view)
+    expect(block_frame == selected_block_frame,
+        "selection changes the card outline and controls, not its QML artwork")
+
+    stroke_world = world.new()
+    defer world.dispose(stroke_world)
+    grass = world.add(stroke_world, 0, world.cell(0.0, 0, 0.0))
+    stroke_view = diorama.new()
+    defer diorama.dispose(stroke_view)
+    stroke_view.width = 320
+    stroke_view.height = 260
+    stroke_view.render_scale = 3
+    stroke_view.benchmark_scale = true
+    stroke_view.zoom = 12.0
+    diorama.draw(stroke_view, stroke_world)
+    stroke_area_low = grass_outline_pixels(stroke_view) / stroke_view.zoom
+    expect(stroke_area_low > 0.0, "sample-resolved grass outline must render at low camera zoom")
+    stroke_view.zoom = 40.0
+    diorama.draw(stroke_view, stroke_world)
+    stroke_area_high = grass_outline_pixels(stroke_view) / stroke_view.zoom
+    expect(stroke_area_high > 0.0, "sample-resolved grass outline must render at high camera zoom")
+    stroke_area_high /= grass.size
+    stroke_area_low /= grass.size
+    grass.size = 5.0 / 3.6
+    stroke_view.zoom = 12.0
+    diorama.draw(stroke_view, stroke_world)
+    stroke_area_large = grass_outline_pixels(stroke_view) /
+        (stroke_view.zoom * grass.size)
+    expect(stroke_area_large > 0.0, "resized grass outline must remain visible")
+    grass.size = 0.6 / 3.6
+    diorama.draw(stroke_view, stroke_world)
+    stroke_area_small = grass_outline_pixels(stroke_view) /
+        (stroke_view.zoom * grass.size)
+    expect(stroke_area_small > 0.0, "minimum-size grass outline must remain visible")
+    w = world.new()
+    defer world.dispose(w)
+    tree = world.add(w, 23, world.cell(0.0, 0, 0.0))
+    view = diorama.new()
+    defer diorama.dispose(view)
+    view.width = 600
+    view.height = 480
+    view.zoom = 44.0
+    view.rustle_id = tree.id
+    view.rustle = 0.0
+    diorama.draw(view, w)
+    _, settled = diorama.fingerprint(view)
+    shadow_pixels = colour_pixels(view, 24, 36, 47)
+    expect(shadow_pixels > 200,
+        "the tree shadow must match the QML's 0.22-alpha screen-space diamond")
+
+    view.rustle = 0.28
+    diorama.draw(view, w)
+    _, pulse = diorama.fingerprint(view)
+    expect(settled != pulse, "the QML rustle pulse must change the rendered tree pixels")
+
+    view.rustle = 0.24
+    diorama.draw(view, w)
+    _, recovery = diorama.fingerprint(view)
+    expect(recovery != pulse, "the QML rustle pulse moves through its return curve")
+
+    view.rustle = 0.0
+    diorama.draw(view, w)
+    _, settled_again = diorama.fingerprint(view)
+    expect(settled_again == settled, "the rendered tree returns to its static pose after rustling")
+
+    w.profile = 2
+    view.time = 1.0
+    diorama.draw(view, w)
+    pink_particles = colour_pixels(view, 253, 164, 175)
+    expect(pink_particles > 0,
+        "High profile must render Sakura's source-colored flat particle triangles")
+
+    layered_world = world.new()
+    defer world.dispose(layered_world)
+    _ = world.add(layered_world, 23, world.cell(0.0, 0, 0.0))
+    front_block = world.add(layered_world, 1, world.cell(0.0, 0, 0.0))
+    world.select(layered_world, front_block, false)
+    layered_world.profile = 2
+    view.time = 1.0
+    diorama.draw(view, layered_world)
+    petal_inks = [0xfbcfe8, 0xf472b6, 0xfda4af, 0xfb7185]
+    expect(colour_pixels_in_block_top(view, petal_inks) == 0,
+        "a selected front card must cover tree particles using QML card z-order")
+
+    oak_world = world.new()
+    defer world.dispose(oak_world)
+    _ = world.add(oak_world, 24, world.cell(0.0, 0, 0.0))
+    oak_world.profile = 2
+    view.time = 1.3 // Mid-fall, when the QML acorn is fully opaque.
+    diorama.draw(view, oak_world)
+    expect(colour_pixels(view, 120, 53, 15) > 0,
+        "Oak particle cap must use the QML's exact top ink")
+    expect(colour_pixels(view, 217, 119, 6) > 0,
+        "Oak particle body must use the QML's exact top ink")
+    expect(colour_pixels(view, 69, 26, 3) > 0,
+        "Oak particle cap must retain the QML's visible left side ink")
+
+    cloud_world = world.new()
+    defer world.dispose(cloud_world)
+    _ = world.add(cloud_world, 29, world.cell(0.0, 0, 0.0))
+    view.time = 0.0
+    diorama.draw(view, cloud_world)
+    // At this source-canvas point, puff e overlaps the earlier right face of
+    // puff c. QML paints e's white top last; the CPU frame must do the same.
+    expect(pixel_colour(view, 306, 213) == 0xffffff,
+        "cloud puff painter order must leave the later QML white top visible")
+
+    lamp_world = world.new()
+    defer world.dispose(lamp_world)
+    _ = world.add(lamp_world, 16, world.cell(0.0, 0, 0.0))
+    diorama.draw(view, lamp_world)
+    expect(pixel_colour(view, 325, 195) != 0x1a2830,
+        "the initial QML lantern glow must reach its source-scaled outer radius")
+
+    fire_world = world.new()
+    defer world.dispose(fire_world)
+    _ = world.add(fire_world, 18, world.cell(0.0, 0, 0.0))
+    fire_world.profile = 1
+    _ = world.advance_animations(fire_world, 0.36, fire_world.profile)
+    diorama.draw(view, fire_world)
+    expect(colour_pixels_near(view, 254, 240, 138, 72) > 0,
+        "a campfire ember must remain visible over its blended light aura")
+
+    pine_world = world.new()
+    defer world.dispose(pine_world)
+    _ = world.add(pine_world, 26, world.cell(0.0, 0, 0.0))
+    pine_world.profile = 2
+    view.time = 1.6 // A seed is at full opacity in the source cycle.
+    diorama.draw(view, pine_world)
+    expect(colour_pixels(view, 255, 255, 255) > 0,
+        "Pine particles must retain the QML snow white without opacity scaling")
+
+    birch_world = world.new()
+    defer world.dispose(birch_world)
+    _ = world.add(birch_world, 27, world.cell(0.0, 0, 0.0))
+    birch_world.profile = 2
+    view.time = 1.9 // One pollen seed reaches its fully visible half-cycle.
+    diorama.draw(view, birch_world)
+    expect(colour_pixels_near(view, 254, 240, 138, 35) > 0,
+        "Birch pollen must follow the QML's unscaled alpha envelope")
+
+    chicken_world = world.new()
+    defer world.dispose(chicken_world)
+    chicken = world.add(chicken_world, 10, world.cell(0.0, 0, 0.0))
+    view.rustle_id = ""
+    view.time = 0.0
+    diorama.draw(view, chicken_world)
+    _, resting = diorama.fingerprint(view)
+    chicken.peck = 0.62 // 180 ms into the QML's first 180/220 ms peck cycle.
+    diorama.draw(view, chicken_world)
+    _, pecking = diorama.fingerprint(view)
+    expect(resting != pecking,
+        "the source-scaled chicken head reach and drop must change rendered pixels")
+    world.set_profile(chicken_world, 0)
+    diorama.draw(view, chicken_world)
+    _, frozen_peck = diorama.fingerprint(view)
+    expect(frozen_peck == pecking,
+        "Off must preserve the last QML-painted chicken peck pose")
+    _ = wildlife.step(chicken_world, 0.7)
+    diorama.draw(view, chicken_world)
+    _, elapsed_off_peck = diorama.fingerprint(view)
+    expect(elapsed_off_peck == frozen_peck,
+        "the peck timer may finish under Off without repainting its frozen pose")
+    world.set_profile(chicken_world, 1)
+    diorama.draw(view, chicken_world)
+    _, resumed_peck = diorama.fingerprint(view)
+    expect(resumed_peck != frozen_peck,
+        "resuming animation repaints the completed chicken peck state")
+
+    fox_world = world.new()
+    defer world.dispose(fox_world)
+    fox = world.add(fox_world, 11, world.cell(0.0, 0, 0.0))
+    world.select(fox_world, fox, false)
+    diorama.draw(view, fox_world)
+    expect(colour_pixels(view, 234, 88, 12) > 0,
+        "selecting an animal keeps its QML canvas coat colors unchanged")
+    world.select(fox_world, null, false)
+    diorama.draw(view, fox_world)
+    standing_fox_y = colour_centroid_y(view, 234, 88, 12)
+    fox.sitting = true
+    diorama.draw(view, fox_world)
+    sitting_fox_y = colour_centroid_y(view, 234, 88, 12)
+    expect(sitting_fox_y > standing_fox_y,
+        "QML sitting lowers the fox body and head within the fixed ground anchor")
+    fox.sitting = false
+    fox.walking = true
+    diorama.draw(view, fox_world)
+    expect(colour_pixels(view, 88, 28, 135) > 0,
+        "walking fox paws retain the QML's purple left-face ink")
+    fox.walking = false
+    fox.sitting = true
+    diorama.draw(view, fox_world)
+    expect(colour_pixels(view, 88, 28, 135) == 0,
+        "sitting fox paws use QML's brown sides instead of the walking-paw purple")
+
+    cat_world = world.new()
+    defer world.dispose(cat_world)
+    cat = world.add(cat_world, 12, world.cell(0.0, 0, 0.0))
+    diorama.draw(view, cat_world)
+    standing_cat_y = colour_centroid_y(view, 249, 115, 22)
+    cat.sitting = true
+    diorama.draw(view, cat_world)
+    sitting_cat_y = colour_centroid_y(view, 249, 115, 22)
+    expect(sitting_cat_y > standing_cat_y,
+        "QML sitting lowers the cat body and head within the fixed ground anchor")
+    cat_world.source_ui_scale = 1.25
+    cat.sitting = false
+    diorama.draw(view, cat_world)
+    scaled_standing_cat_y = colour_centroid_y(view, 249, 115, 22)
+    cat.sitting = true
+    diorama.draw(view, cat_world)
+    scaled_sitting_cat_y = colour_centroid_y(view, 249, 115, 22)
+    expect(scaled_sitting_cat_y > scaled_standing_cat_y,
+        "the QML cat sitting offset follows the rounded 1.25 source UI grid")
+    cat_world.source_ui_scale = 1.0
+    cat.sitting = false
+    cat.walking = true
+    cat.walk_step = 0.0
+    diorama.draw(view, cat_world)
+    _, cat_stride_start = diorama.fingerprint(view)
+    cat.walk_step = 1.5707963267948966
+    diorama.draw(view, cat_world)
+    _, cat_stride_midpoint = diorama.fingerprint(view)
+    expect(cat_stride_start != cat_stride_midpoint,
+        "the QML cat gait moves its legs and body at the source phase")
+
+    sheep_world = world.new()
+    defer world.dispose(sheep_world)
+    sheep = world.add(sheep_world, 13, world.cell(0.0, 0, 0.0))
+    diorama.draw(view, sheep_world)
+    expect(colour_pixels(view, 51, 65, 85) > 0,
+        "the QML sheep head keeps its charcoal palette")
+    sheep.walking = true
+    sheep.walk_step = 0.0
+    diorama.draw(view, sheep_world)
+    _, sheep_stride_start = diorama.fingerprint(view)
+    sheep.walk_step = 1.5707963267948966
+    diorama.draw(view, sheep_world)
+    _, sheep_stride_midpoint = diorama.fingerprint(view)
+    expect(sheep_stride_start != sheep_stride_midpoint,
+        "the QML sheep gait moves hooves and wool at the source phase")
+
+    pig_world = world.new()
+    defer world.dispose(pig_world)
+    pig = world.add(pig_world, 14, world.cell(0.0, 0, 0.0))
+    diorama.draw(view, pig_world)
+    expect(colour_pixels(view, 244, 114, 182) > 0 &&
+        colour_pixels(view, 251, 207, 232) > 0,
+        "the QML pig body and snout keep their source pink palette")
+    pig.walking = true
+    pig.walk_step = 0.0
+    diorama.draw(view, pig_world)
+    _, pig_stride_start = diorama.fingerprint(view)
+    pig.walk_step = 1.5707963267948966
+    diorama.draw(view, pig_world)
+    _, pig_stride_midpoint = diorama.fingerprint(view)
+    expect(pig_stride_start != pig_stride_midpoint,
+        "the QML pig gait moves trotters and body at the source phase")
+
+    chicken.walking = true
+    chicken.progress = 0.5
+    chicken.to_pose = world.pose(world.cell(2.0, 1, 0.0), 1.0)
+    chicken_world.source_ui_scale = 1.0
+    diorama.draw(view, chicken_world)
+    _, default_hop = diorama.fingerprint(view)
+    chicken_world.source_ui_scale = 1.25
+    diorama.draw(view, chicken_world)
+    _, imported_hop = diorama.fingerprint(view)
+    expect(default_hop != imported_hop,
+        "QML's fixed-pixel sine hop must scale through the imported source grid")
+
+    depth_world = world.new()
+    defer world.dispose(depth_world)
+    walker = world.add(depth_world, 10, world.cell(0.0, 0, 0.0))
+    walker.to_pose = world.pose(world.cell(2.0, 0, 0.0), 0.0)
+    resting_start_key = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    walker.walking = true
+    start_key = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    walker.progress = 0.5
+    mid_key = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    expect(mid_key > start_key,
+        "a walking animal's painter layer follows the QML's interpolated screen position")
+    walker.from_pose = walker.to_pose
+    walker.walking = false
+    settled_key = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    expect(settled_key > resting_start_key,
+        "a settled animal's painter layer follows its last completed QML card position")
+
+    walker.from_pose = world.pose(world.cell(0.0, 1, 0.0), 1.0)
+    walker.to_pose = world.pose(world.cell(0.0, 0, 0.0), 0.0)
+    walker.pos = walker.from_pose.cell
+    walker.bottom = walker.from_pose.bottom
+    walker.progress = 0.0
+    walker.walking = true
+    recovery_start = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    expect(recovery_start < start_key,
+        "a recovery hop switches to the QML target elevation as soon as it starts")
+    walker.progress = 0.5
+    recovery_mid = card_z_key(walker, 28.8, 0, 1, view, depth_world)
+    expect(recovery_mid > recovery_start,
+        "a recovery hop depth follows its interpolated screen position")
+    println("The render checks per-sample CPU coverage and depth, QML-projected outline widths, cloud painter order, lantern halo radius, tree rustle/particles, Oak acorn inks, chicken peck, quadruped source palettes and gait, fox/cat resting poses, imported-scale hop behavior, and QML wildlife depth transitions.")
+}

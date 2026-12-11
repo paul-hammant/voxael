@@ -8,3 +8,7 @@
 .heald/
 AGENTS.md
 
+/build/
+/world.json
+__pycache__/
+*.py[cod]

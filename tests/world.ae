@@ -1,0 +1,1035 @@
+// Build with ae build tests/world.ae -o build/test-world, then pass a
+// temporary file path. This program does not need a display or UI library.
+import std.fs
+import std.os
+import std.math
+import std.string
+import std.path
+import world
+import wildlife
+import catalog
+
+expect(ok: bool, detail: string) {
+    if !ok { panic(detail) }
+}
+
+near(a: float, b: float) -> bool { return math.abs_float(a - b) < 0.00001 }
+
+default_world_path() {
+    home = "/home/voxel-test"
+    app_data = "/profile/local-app-data"
+    state_home = "/profile/xdg-state"
+    expect(world.default_state_dir_for("linux", state_home, app_data, home) ==
+        path.join(state_home, "voxel"),
+        "use the XDG application state directory on Linux")
+    expect(world.default_state_dir_for("freebsd", "", "", home) ==
+        path.join(home, ".local/state/voxel"),
+        "use the local application state directory on FreeBSD")
+    expect(world.default_state_dir_for("darwin", "", "", home) ==
+        path.join(home, "Library/Application Support/Voxel"),
+        "use the Application Support directory on macOS")
+    expect(world.default_state_dir_for("windows", "", app_data, home) ==
+        path.join(app_data, "Voxel"),
+        "use the native per-user application directory on Windows")
+    expect(world.default_state_dir_for("windows", state_home, app_data, home) ==
+        path.join(state_home, "voxel"),
+        "prefer XDG_STATE_HOME when it is set on Windows")
+    expect(world.default_state_dir_for("darwin", "", "", "") == "",
+        "report no state directory when no per-user home is available")
+    expect(world.default_file_for("windows", "", "", app_data, home) ==
+        path.join(app_data, "Voxel/world.json"),
+        "select LOCALAPPDATA for the Windows fallback")
+    expect(world.default_file_for("darwin", "", "", "", home) ==
+        path.join(home, "Library/Application Support/Voxel/world.json"),
+        "select Application Support for the macOS fallback")
+    expect(world.default_file_for("freebsd", "", "", "", home) ==
+        path.join(home, ".local/state/voxel/world.json"),
+        "select the local state directory for the FreeBSD fallback")
+    expect(world.default_file_for("windows", "", state_home, app_data, home) ==
+        path.join(state_home, "voxel/world.json"),
+        "XDG_STATE_HOME takes precedence over the Windows fallback")
+    expect(world.default_file_for("darwin", "/custom/world.json", state_home,
+        app_data, home) == "/custom/world.json",
+        "VOXEL_WORLD takes precedence over XDG_STATE_HOME on every target")
+    expect(world.default_file_for("darwin", "", "", "", "") == "world.json",
+        "use the current-directory fallback when a home directory is absent")
+
+    override = os.os_getenv("VOXEL_WORLD")
+    if override != null && override != "" {
+        expect(world.default_file() == override,
+            "VOXEL_WORLD overrides the platform's default world path")
+        return
+    }
+    base = os.os_getenv("XDG_STATE_HOME")
+    if base != null && base != "" {
+        expect(world.default_file() == path.join(base, "voxel/world.json"),
+            "use XDG_STATE_HOME on every supported platform when set")
+        return
+    }
+    when target.os == "windows" {
+        base = os.os_getenv("LOCALAPPDATA")
+        if base != null && base != "" {
+            expect(world.default_file() == path.join(base, "Voxel/world.json"),
+                "use LOCALAPPDATA for a native Windows world")
+            return
+        }
+    }
+    base = os.os_getenv("HOME")
+    if base != null && base != "" {
+        when target.os == "darwin" {
+            expect(world.default_file() == path.join(base, "Library/Application Support/Voxel/world.json"),
+                "use Application Support for a macOS world")
+        } else {
+            expect(world.default_file() == path.join(base, ".local/state/voxel/world.json"),
+                "use the per-user local state path for a Linux or FreeBSD world")
+        }
+    } else {
+        expect(world.default_file() == "world.json",
+            "fall back to the current directory when no state home is available")
+    }
+}
+
+editing(w: *world.World, file: string) {
+    anchor = world.add(w, 0, world.cell(0, 0, 0))
+    neighbour = world.add(w, 1, world.cell(1, 0, 0))
+    tree = world.add(w, 23, world.cell(1, 1, 0))
+    obstacle = world.add(w, 6, world.cell(4, 0, 0))
+    world.select(w, anchor, true)
+    expect(tree.selected && !obstacle.selected, "select the supported tree without selecting the distant block")
+    expect(world.transform(w, 3, 0, 0, 0), "an island can be dragged across another piece")
+    expect(anchor.pos.x == 3 && neighbour.pos.x == 4 && tree.pos.x == 4 && obstacle.pos.x == 4,
+        "free group drags preserve overlapping positions")
+    expect(world.transform(w, -3, 0, 0, 0), "move the island back from the overlapping position")
+    expect(world.transform(w, 0, 0, 0, 1), "turn about the island centroid")
+    expect(near(anchor.pos.x, 37.0 / 56.0) && near(anchor.pos.z, -37.0 / 56.0) &&
+        near(tree.pos.z, 19.0 / 56.0) && near(neighbour.pos.z, tree.pos.z),
+        "rotate and round projected support and tree centers to source pixels")
+    expect(anchor.facing == 1 && neighbour.facing == 1 && tree.facing == 1,
+        "an island turn updates every saved card angle while block and tree artwork stays fixed")
+    tree.locked = true
+    expect(world.transform(w, 1, 0, 0, 0) && tree.pos.x > 1 && anchor.pos.x > 1,
+        "an unlocked island root can move its connected locked member")
+    expect(world.transform(w, -1, 0, 0, 0), "move the island and its locked member back")
+    world.select(w, tree, false)
+    locked_size = tree.size
+    expect(!world.transform(w, 1, 0, 0, 0) && !world.resize(w, 0.125) &&
+        tree.size == locked_size && !world.remove_selection(w),
+        "a locked piece still blocks direct movement, resizing, and removal")
+    world.select(w, anchor, true)
+    tree.size = 1.25
+    w.profile = 2
+    expect(world.save(w, file) == "", "write world")
+    world.clear(w)
+    expect(world.load(w, file) == "", "reload world")
+    expect(world.count(w) == 4 && w.profile == 2, "reload pieces and profile")
+    restored = world.at(w, 2)
+    expect(restored.locked && restored.facing == 1 && restored.size == 1.25 &&
+        near(restored.pos.z, 19.0 / 56.0), "reload exact source-pixel transforms and lock")
+    expect(fs.write(file, "{broken") == "", "write broken save")
+    expect(world.load(w, file) != "" && world.count(w) == 4, "bad save should preserve the current world")
+    world.select(w, world.at(w, 0), true)
+    expect(world.remove_selection(w) && world.count(w) == 1,
+        "removing an island also removes connected locked members")
+}
+
+scaled_cluster_rotation(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    support.size = 1.25
+    top = world.add(w, 1, world.cell(0, 1, 0))
+    top.bottom = 1.25
+    // QML's rotation frame uses the selected root's 28-pixel elevation step
+    // for this whole island, while the scaled support's top is 35 pixels up.
+    // The projected-center rotation therefore introduces a 7-pixel residual
+    // which the native world-coordinate-only rotation used to discard.
+    world.select(w, top, true)
+    expect(support.selected && top.selected, "select a mixed-scale stacked island")
+    expect(world.transform(w, 0, 0, 0, 1), "rotate the mixed-scale island")
+    expect(near(support.pos.x, -15.0 / 56.0) && near(support.pos.z, -1.0 / 56.0) &&
+        near(top.pos.x, 13.0 / 56.0) && near(top.pos.z, -1.0 / 56.0),
+        "rotation preserves QML's projected-center frame for differently sized stacked blocks")
+}
+
+island_reach(w: *world.World) {
+    world.clear(w)
+    root = world.add(w, 0, world.cell(0, 0, 0))
+    edge_member = world.add(w, 1, world.cell(1.99, 0, 0))
+    world.select(w, root, true)
+    expect(root.selected && edge_member.selected,
+        "island connectivity includes pieces within QML's pixel-scaled same-level radius")
+
+    world.clear(w)
+    root = world.add(w, 0, world.cell(0, 0, 0))
+    beyond = world.add(w, 1, world.cell(2.02, 0, 0))
+    world.select(w, root, true)
+    expect(root.selected && !beyond.selected,
+        "island connectivity excludes pieces just beyond QML's same-level radius")
+
+    world.clear(w)
+    root = world.add(w, 0, world.cell(0, 0, 0))
+    stacked = world.add(w, 23, world.cell(0, 1, 0))
+    world.select(w, root, true)
+    expect(root.selected && stacked.selected,
+        "island connectivity includes a QML piece stacked one elevation above its support")
+
+    world.clear(w)
+    root = world.add(w, 0, world.cell(0, 0, 0))
+    distant = world.add(w, 23, world.cell(0, 2, 0))
+    world.select(w, root, true)
+    expect(root.selected && !distant.selected,
+        "island connectivity excludes pieces separated by two elevation levels")
+}
+
+resize_anchor(w: *world.World) {
+    kinds = [0, 10, 16, 23, catalog.CLOCK, catalog.CLOUD]
+    for (i = 0; i < kinds.len; i++) {
+        world.clear(w)
+        part = world.add(w, kinds[i], world.cell(0.3, 0, 0.8))
+        world.select(w, part, false)
+        old_u = part.pos.x - part.pos.z
+        old_down = -(part.pos.x + part.pos.z) * 0.5
+        target_size = part.size + 0.125
+        expect(world.resize_to(w, target_size), "resize the selected QML card")
+        scale = catalog.default_scale(kinds[i])
+        source_eight = math.round(8.0 * w.source_ui_scale)
+        source_grid = math.round(source_eight * 3.6 * 0.5) * 2.0
+        old_width = 0.0
+        new_width = 0.0
+        old_anchor_y = 0.0
+        new_anchor_y = 0.0
+        if catalog.is_block(kinds[i]) {
+            old_voxel = math.round(source_eight * scale * 0.5) * 2.0
+            new_voxel = math.round(source_eight * scale * target_size * 0.5) * 2.0
+            old_width = math.round(old_voxel * 2.4 * 0.5) * 2.0
+            new_width = math.round(new_voxel * 2.4 * 0.5) * 2.0
+            old_anchor_y = old_width * (1.7 / 2.4)
+            new_anchor_y = new_width * (1.7 / 2.4)
+        } else if catalog.is_tree(kinds[i]) {
+            old_voxel = math.round(source_eight * scale * 0.5) * 2.0
+            new_voxel = math.round(source_eight * scale * target_size * 0.5) * 2.0
+            old_width = old_voxel * 4.8
+            new_width = new_voxel * 4.8
+            old_anchor_y = old_voxel * 6.0
+            new_anchor_y = new_voxel * 6.0
+        } else if catalog.is_animal(kinds[i]) {
+            old_width = source_eight * 4.0 * scale
+            new_width = source_eight * 4.0 * scale * target_size
+            old_anchor_y = old_width * 0.78
+            new_anchor_y = new_width * 0.78
+        } else if catalog.is_prop(kinds[i]) {
+            old_voxel = math.round(source_eight * scale * 0.5) * 2.0
+            new_voxel = math.round(source_eight * scale * target_size * 0.5) * 2.0
+            old_width = math.round(old_voxel * 3.6 * 0.5) * 2.0
+            new_width = math.round(new_voxel * 3.6 * 0.5) * 2.0
+            old_anchor_y = math.round(old_voxel * 4.4 * 0.5) * 2.0 * 0.75
+            new_anchor_y = math.round(new_voxel * 4.4 * 0.5) * 2.0 * 0.75
+        } else if kinds[i] == catalog.CLOCK {
+            old_width = source_eight * (270.0 / 8.0) * scale
+            new_width = source_eight * (270.0 / 8.0) * scale * target_size
+            old_anchor_y = source_eight * 7.5 * scale
+            new_anchor_y = source_eight * 7.5 * scale * target_size
+        } else {
+            old_width = source_eight * 7.0 * scale
+            new_width = source_eight * 7.0 * scale * target_size
+            old_anchor_y = source_eight * 3.06 * scale
+            new_anchor_y = source_eight * 3.06 * scale * target_size
+        }
+        expected_u = (new_width - old_width) * 0.5 / source_grid
+        expected_down = (new_anchor_y - old_anchor_y) / source_grid
+        new_u = part.pos.x - part.pos.z
+        new_down = -(part.pos.x + part.pos.z) * 0.5
+        expect(near(new_u - old_u, expected_u) && near(new_down - old_down, expected_down),
+            "resize keeps the QML card top-left fixed for each size class")
+    }
+}
+
+resize_limits(w: *world.World) {
+    for (kind = 0; kind < catalog.count(); kind++) {
+        world.clear(w)
+        part = world.add(w, kind, world.cell(0, 0, 0))
+        world.select(w, part, false)
+        scale = catalog.default_scale(kind)
+        expect(world.resize_to(w, -100.0) && near(part.size * scale, 0.6),
+            "resize clamps ${catalog.id(kind)} to QML's 0.6 minimum displayed scale")
+        expect(world.resize_to(w, 100.0) && near(part.size * scale, 5.0),
+            "resize clamps ${catalog.id(kind)} to QML's 5.0 maximum displayed scale")
+        expect(!world.resize_to(w, 100.0),
+            "resize at the maximum displayed scale is a no-op")
+    }
+}
+
+magnetic_drag(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    world.select(w, support, false)
+    expect(world.resize_to(w, 1.25), "resize a terrain block")
+    moving = world.add(w, 9, world.cell(6, 0, 0))
+    blocker = world.add(w, 1, world.cell(3.31, 0, 0.12))
+    world.select(w, moving, false)
+    free = world.pose(world.cell(3.31, 0, 0.12), 0.0)
+    target, size, snapped = world.snap(w, free, 1.0, 0.64)
+    expect(!snapped && world.relocate(w, target, size) && near(moving.pos.x, 3.31) &&
+        blocker.pos.x == moving.pos.x && near(blocker.pos.z, moving.pos.z),
+        "a free drag may overlap a block outside snap range")
+    raw = world.pose(world.cell(support.pos.x - 1.16, 0, support.pos.z - 1.18), support.bottom)
+    target_2, size_2, snapped_2 = world.snap(w, raw, 1.0, 0.64)
+    expect(snapped_2, "magnetic drag finds the nearby slot")
+    expect(world.relocate(w, target_2, size_2), "magnetic drag changes elevation")
+    expect(near(moving.pos.x, support.pos.x) && near(moving.pos.z, support.pos.z) &&
+        moving.pos.y == support.pos.y + 1 && near(moving.bottom, support.bottom + 36.0 / 28.0) &&
+        near(moving.size, 1.25),
+        "block snaps by QML's rounded 36-pixel scaled top step and inherits scale")
+}
+
+occupied_snap(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    cap = world.add(w, 1, world.cell(0, 1, 0))
+    moving = world.add(w, 9, world.cell(5, 0, 0))
+    world.select(w, moving, false)
+    raw = world.surface_pose(support)
+    _, _, snapped = world.snap(w, raw, moving.size, 0.64)
+    expect(cap != null && !snapped, "magnetic snapping skips a visually occupied support slot")
+}
+
+cloud_snap(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    cloud = world.add(w, catalog.CLOUD, world.cell(5, 0, 0))
+    world.select(w, cloud, false)
+    raw = world.pose(world.cell(1.1, 0, 0), 0.0)
+    _, _, default_snapped = world.snap(w, raw, cloud.size, 0.64)
+    // At default scale, the cloud's side slot falls within QML's 28-pixel
+    // occupied radius. Resizing it to one block unit clears that radius.
+    cloud.size = 36.0 / 22.0
+    raw = world.pose(world.cell(1.1, 0, 0), 0.0)
+    target, _, snapped = world.snap(w, raw, cloud.size, 0.64)
+    expect(support != null && cloud != null && !default_snapped && snapped && near(target.cell.x, 1.0) &&
+        target.cell.y == 0 && target.cell.z == 0.0 && near(target.bottom, 0.0),
+        "cloud side snapping follows the QML scale and occupied-slot radius")
+
+    // Imported QML worlds retain their UI scale. A 30-pixel side step at
+    // scale 1.25 is 33.5 pixels away in isometric projection, outside the
+    // source's 28-pixel occupied radius. Measuring in unscaled world units
+    // incorrectly rejects this otherwise valid snap.
+    w.source_ui_scale = 1.25
+    cloud.size = 1.36
+    raw = world.pose(world.cell(0.9, 0, 0), 0.0)
+    scaled_target, _, scaled_snapped = world.snap(w, raw, cloud.size, 0.64)
+    expect(scaled_snapped && near(scaled_target.cell.x, 30.0 / 36.0) &&
+        scaled_target.cell.y == 0 && near(scaled_target.cell.z, 0.0),
+        "cloud side-slot occupancy uses the imported QML pixel scale")
+    w.source_ui_scale = 1.0
+}
+
+scaled_side_snap(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    support.size = 1.25
+    moving = world.add(w, 1, world.cell(5, 0, 0))
+    moving.size = 0.75
+    world.select(w, moving, false)
+    source_step = 36.0 / 28.0
+    raw = world.pose(world.cell(source_step + 0.1, 0, 0), 0.0)
+    target, size, snapped = world.snap(w, raw, moving.size, 0.64)
+    expect(snapped && near(target.cell.x, source_step) && near(target.cell.z, 0.0) &&
+        near(size, support.size),
+        "a side snap uses the target block's rounded scale, not an average of both block sizes")
+}
+
+scaled_top_snap(w: *world.World) {
+    world.clear(w)
+    w.source_ui_scale = 1.25
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    support.size = 1.25
+    moving = world.add(w, 1, world.cell(5, 0, 0))
+    world.select(w, moving, false)
+    // QML rounds Style.space(8) * (3.6 * 1.25) to an even 46 pixels;
+    // the imported UI grid is 36 pixels, so the stack step is 46 / 36.
+    expected_step = 46.0 / 36.0
+    raw = world.pose(world.cell(-1.16, 0, -1.18), 0.0)
+    target, size, snapped = world.snap(w, raw, moving.size, 0.64)
+    expect(snapped && near(target.cell.x, support.pos.x) &&
+        near(target.cell.z, support.pos.z) && target.cell.y == support.pos.y + 1 &&
+        near(target.bottom, support.bottom + expected_step) && near(size, support.size),
+        "vertical top snapping keeps QML's even-pixel step at imported UI scale")
+    w.source_ui_scale = 1.0
+}
+
+four_side_snaps(w: *world.World) {
+    for (side = 0; side < 4; side++) {
+        world.clear(w)
+        support = world.add(w, 0, world.cell(0, 0, 0))
+        moving = world.add(w, 1, world.cell(5, 0, 0))
+        world.select(w, moving, false)
+        x = 0.0
+        z = 0.0
+        if side == 0 { x = 1.0 }
+        if side == 1 { x = -1.0 }
+        if side == 2 { z = 1.0 }
+        if side == 3 { z = -1.0 }
+        raw = world.pose(world.cell(x + x * 0.1, 0, z + z * 0.1), 0.0)
+        target, _, snapped = world.snap(w, raw, moving.size, 0.64)
+        expect(support != null && snapped && near(target.cell.x, x) &&
+            near(target.cell.z, z) && target.cell.y == 0,
+            "magnetic snapping preserves each of QML's four isometric side slots")
+    }
+}
+
+snap_threshold_inclusive(w: *world.World) {
+    world.clear(w)
+    support = world.add(w, 0, world.cell(0, 0, 0))
+    moving = world.add(w, 1, world.cell(5, 0, 0))
+    world.select(w, moving, false)
+    // A one-axis world-space offset projects to (d, d/2). Use the same
+    // computed distance as the threshold to exercise QML's inclusive edge.
+    offset = 0.64 / math.sqrt(1.25)
+    threshold = math.sqrt(offset * offset + (offset * 0.5) * (offset * 0.5))
+    raw = world.pose(world.cell(1.0 + offset, 0, 0), 0.0)
+    target, _, snapped = world.snap(w, raw, moving.size, threshold)
+    expect(support != null && snapped && near(target.cell.x, 1.0) &&
+        near(target.cell.y, 0) && near(target.cell.z, 0.0),
+        "magnetic snapping accepts a candidate exactly at the QML reach boundary")
+}
+
+group_snap_elevation_floor(w: *world.World) {
+    world.clear(w)
+    lower = world.add(w, 0, world.cell(0, 0, 0))
+    root = world.add(w, 1, world.cell(0, 1, 0))
+    lower.size = 1.0
+    root.bottom = 1.0
+    target = world.add(w, 2, world.cell(4, 0, 0))
+    world.select(w, root, true)
+    world.begin_drag(w)
+    raw = world.pose(world.cell(5.0, 1, 0), 1.0)
+    snapped_pose, size, snapped = world.snap(w, raw, root.size, 36.0 / 28.0)
+    expect(snapped && near(snapped_pose.cell.x, 4.0) && snapped_pose.cell.y == 0 &&
+        near(snapped_pose.cell.z, -1.0),
+        "a raised island can find a ground-level side snap")
+    expect(world.drag_relocate(w, snapped_pose, size), "relocate the island onto the ground-level snap")
+    expect(lower.pos.y == 0 && root.pos.y == 0 && near(lower.bottom, -1.0) &&
+        near(root.bottom, 0.0) && near(lower.pos.x, 4.0) && near(root.pos.x, 4.0) &&
+        near(lower.pos.z, -1.0) && near(root.pos.z, -1.0),
+        "group snapping clamps member elevations to zero while preserving the shared screen-space shift")
+    expect(world.drag_relocate(w, world.surface_pose(target), size) &&
+        lower.pos.y == 0 && root.pos.y == 1 && near(lower.bottom, 0.0) &&
+        near(root.bottom, 1.0),
+        "moving from the floor-clamped snap restores member elevations from drag-start poses")
+    world.end_drag(w)
+    expect(target != null, "retain the external snap support")
+}
+
+elevation_floor(w: *world.World, file: string) {
+    world.clear(w)
+    block = world.add(w, 0, world.cell(0, 0, 0))
+    world.select(w, block, false)
+    expect(!world.transform(w, 0, -1, 0, 0) && block.pos.y == 0 && near(block.bottom, 0.0),
+        "lowering cannot take a piece below the source elevation floor")
+    expect(world.transform(w, 0, 1, 0, 0) && near(block.bottom, 8.0 * 3.6 / 28.0),
+        "Raise uses QML's unrounded scaled pixel step")
+    expect(world.transform(w, 0, -1, 0, 0) &&
+        block.pos.y == 0 && near(block.bottom, 0.0), "a raised piece can return to elevation zero")
+    prior = world.add(w, 1, world.cell(3, -2, 0))
+    prior_id = prior.id
+    expect(world.save(w, file) == "", "save a world with a prior negative elevation")
+    world.clear(w)
+    expect(world.load(w, file) == "", "reload a world with a prior negative elevation")
+    imported = world.find_piece(w, prior_id)
+    world.select(w, imported, false)
+    expect(world.transform(w, 0.5, 0, 0, 0) && imported.pos.y == -2 && near(imported.bottom, -2.0),
+        "horizontal edits preserve a negative elevation loaded from a world")
+    expect(!world.transform(w, 0, -1, 0, 0) && imported.pos.y == -2 &&
+        world.transform(w, 0, 1, 0, 0) && imported.pos.y == -1,
+        "the elevation floor blocks further descent while allowing a negative saved piece to rise")
+}
+
+animals(w: *world.World, file: string) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 8, world.cell(1, 0, 0))
+    bridge = world.add(w, 21, world.cell(1, 1, 0))
+    chicken = world.add(w, 10, world.cell(0, 1, 0))
+    expect(bridge != null && chicken != null, "create the bridge and animal fixture")
+    expect(chicken.idle_period >= 1.2 && chicken.idle_period <= 3.2 &&
+        chicken.wait == chicken.idle_period,
+        "a new animal starts with the QML component-completion 1.2–3.2 second delay")
+    expect(!world.walkable(bridge) && world.walkable(world.at(w, 1)),
+        "QML wildlife walks on exposed modular blocks, not bridge props")
+    expect(chicken.animal_facing == 3, "an animal starts facing screen-right like QML")
+    chicken.wait = 0.0
+    w.profile = 1
+    _ = wildlife.step(w, 0.05, chicken)
+    expect(!chicken.walking && chicken.wait > 0.0, "hover defers a fresh walk")
+    chicken.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(chicken.walking && near(chicken.to_pose.bottom, 1.0) && near(chicken.to_pose.cell.x, 1.0),
+        "an animal should walk onto the exposed water block beneath the decorative bridge")
+    expect(chicken.animal_facing == 3, "a screen-right walk uses the QML left/right facing")
+    world.select(w, chicken, false)
+    moving_progress = chicken.progress
+    _ = wildlife.step(w, 0.10, chicken)
+    expect(chicken.walking && chicken.progress > moving_progress,
+        "selection and hover defer the next walk without interrupting the current hop")
+    expect(near(chicken.walk_step, 0.64 * 3.141592653589793),
+        "the QML 80 ms gait timer advances by 0.64 pi radians per tick")
+    expect(world.toggle_lock(w) && chicken.walking,
+        "locking an animal leaves its in-flight QML walk running")
+    world.select(w, null, false)
+    w.profile = 0
+    frozen_step = chicken.walk_step
+    _ = wildlife.step(w, 0.55)
+    expect(chicken.walking && chicken.progress > 0.0 && chicken.walk_step == frozen_step,
+        "Off lets the hop continue while pausing the QML gait timer")
+    _ = wildlife.step(w, 0.60)
+    expect(!chicken.walking && near(chicken.from_pose.cell.x, 1.0) && chicken.peck > 0.0 &&
+        chicken.wait >= 3.2 && chicken.wait <= 7.4 && chicken.wait == chicken.idle_period,
+        "an in-flight chicken lands and starts its post-walk peck with QML's longer timer under Off")
+    peck_before = chicken.peck
+    _ = wildlife.step(w, 0.20, chicken)
+    expect(chicken.peck < peck_before && !chicken.walking,
+        "Off lets an active peck finish without scheduling a new walk")
+    w.profile = 1
+    expect(near(chicken.pos.x, 0.0), "patrol must leave the saved edit anchor in place")
+    chicken.wait = 0.01
+    world.select(w, chicken, false)
+    _ = wildlife.step(w, 0.02, chicken)
+    expect(!chicken.walking && chicken.wait >= 3.2,
+        "selection restarts the QML wildlife idle timer instead of walking immediately after deselection")
+    world.select(w, null, false)
+
+    world.select(w, bridge, false)
+    expect(world.remove_selection(w), "remove the bridge")
+    world.select(w, null, false)
+    chicken.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(!chicken.walking || !near(chicken.to_pose.bottom, 1.3),
+        "bridge props are never wildlife destinations")
+
+    chicken.animal_facing = 1
+    chicken_id = chicken.id
+    expect(world.save(w, file) == "" && world.load(w, file) == "", "round-trip an animal's saved world")
+    expect(world.find_piece(w, chicken_id).animal_facing == 3,
+        "runtime left/right facing is not serialized; QML animals restart facing right")
+
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(1, 0, 0))
+    locked_chicken = world.add(w, 10, world.cell(0, 1, 0))
+    locked_chicken.locked = true
+    locked_chicken.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(locked_chicken.walking,
+        "locking an animal hides editing controls but does not pause its QML wildlife timer")
+
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(8, 0, 0))
+    isolated = world.add(w, 11, world.cell(0, 1, 0))
+    expect(isolated != null, "create an isolated fox for the gap check")
+    isolated.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(!isolated.walking, "wildlife must not walk through the sky to a disconnected island")
+
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(3, 0, 0))
+    dropped = world.add(w, 10, world.cell(0, 0, 0))
+    dropped.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(dropped.walking && near(dropped.to_pose.cell.x, 3.0) &&
+        near(dropped.to_pose.bottom, 1.0),
+        "an unsupported QML animal walks to the nearest exposed block surface")
+
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    removable = world.add(w, 0, world.cell(1, 0, 0))
+    mid_hop = world.add(w, 10, world.cell(0, 1, 0))
+    mid_hop.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(mid_hop.walking && near(mid_hop.to_pose.cell.x, 1.0),
+        "start a hop before editing its destination support")
+    world.select(w, removable, false)
+    expect(world.remove_selection(w), "remove a block during a hop")
+    _ = wildlife.step(w, 1.1)
+    expect(!mid_hop.walking && near(mid_hop.from_pose.cell.x, 1.0),
+        "QML finishes an in-flight hop after its destination block is removed")
+    mid_hop.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(mid_hop.walking && near(mid_hop.to_pose.cell.x, 0.0),
+        "the next QML wander recovers the animal to the nearest exposed block")
+}
+
+adopt_live_animal(w: *world.World) {
+    world.clear(w)
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.from_pose = world.pose(world.cell(0, 1, 0), 1.0)
+    animal.to_pose = world.pose(world.cell(2, 2, 4), 3.0)
+    animal.progress = 0.25
+    animal.walking = true
+    eased = 2.0 * 0.25 * 0.25
+    hop = math.sin(eased * 3.141592653589793) * 10.0 / 28.0
+    world.adopt_animal_position(w, animal)
+    expect(!animal.walking && animal.progress == 0.0 && animal.pos.y == 2 &&
+        near(animal.pos.x, 2.0 * eased) && near(animal.pos.z, 4.0 * eased) &&
+        near(animal.bottom, 1.0 + 2.0 * eased + hop),
+        "editing an early recovery hop adopts its current pose and QML target elevation")
+    expect(near(animal.from_pose.cell.x, animal.pos.x) &&
+        near(animal.from_pose.cell.z, animal.pos.z) && near(animal.from_pose.bottom, animal.bottom),
+        "the adopted visual pose becomes the animal's new stable editing anchor")
+
+    world.clear(w)
+    w.source_ui_scale = 1.25
+    animal = world.add(w, 11, world.cell(0, 1, 0))
+    animal.from_pose = world.pose(world.cell(0, 1, 0), 1.0)
+    animal.to_pose = world.pose(world.cell(2, 2, 4), 3.0)
+    animal.progress = 0.75
+    animal.walking = true
+    eased = 1.0 - 2.0 * 0.25 * 0.25
+    hop = math.sin(eased * 3.141592653589793) * 7.0 / 36.0
+    world.adopt_animal_position(w, animal)
+    expect(animal.pos.y == 2 && near(animal.pos.x, 2.0 * eased) &&
+        near(animal.pos.z, 4.0 * eased) && near(animal.bottom, 1.0 + 2.0 * eased + hop),
+        "an imported-scale recovery edit uses the QML destination elevation and hop arc")
+    w.source_ui_scale = 1.0
+}
+
+animal_cover_bounds(w: *world.World) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    // Its center is 22.4 px from the lower block in screen X and 12 px
+    // from the block's top center in screen Y. QML's 28 px AABB hides it,
+    // although their 3D boxes do not overlap in the port's old 0.3 test.
+    _ = world.add(w, 0, world.cell(0.8, 1, 0))
+    distant = world.add(w, 0, world.cell(3, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(distant != null && animal.walking && near(animal.to_pose.cell.x, 3.0),
+        "the QML 28-pixel cover bounds exclude a partially covered block from wildlife recovery")
+}
+
+animal_walk_reach(w: *world.World) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(2.37, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(!animal.walking,
+        "an animal must not hop to a block beyond the QML 4.2-times-size screen reach")
+
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(2.35, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(animal.walking && near(animal.to_pose.cell.x, 2.35),
+        "an animal may hop to a block just within the QML screen reach")
+
+    // Quickshell positions are stored in screen pixels, and the source
+    // spacing grid rounds differently at a 1.25 UI scale (36 px vs 28 px).
+    world.clear(w)
+    w.source_ui_scale = 1.25
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(2.30, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(!animal.walking,
+        "the 1.25-scale QML walk radius rejects a hop beyond the rounded 36-pixel source grid")
+
+    world.clear(w)
+    w.source_ui_scale = 1.25
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(2.29, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(animal.walking && near(animal.to_pose.cell.x, 2.29),
+        "the 1.25-scale QML walk radius accepts a hop just within the rounded source grid")
+    w.source_ui_scale = 1.0
+}
+
+wildlife_random_choice(w: *world.World) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(1, 0, 0))
+    _ = world.add(w, 0, world.cell(-1, 0, 0))
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.wait = 0.0
+
+    // QML builds its ordered neighbor list and draws once for the selected
+    // index. Compare the next random value too, so reservoir sampling cannot
+    // silently consume one draw per candidate while remaining uniform.
+    math.random_seed(7)
+    expected_index = math.floor(math.random_float() * 2.0) as int
+    expected_next = math.random_float()
+    math.random_seed(7)
+    _ = wildlife.step(w, 0.05)
+    actual_next = math.random_float()
+    expected_x = if expected_index == 0 { 1.0 } else { -1.0 }
+    expect(animal.walking && near(animal.to_pose.cell.x, expected_x) &&
+        expected_next == actual_next,
+        "wildlife chooses from QML's ordered neighbor list with one random draw")
+}
+
+wildlife_random_timing(w: *world.World) {
+    math.random_seed(7)
+    _ = math.random_float() // QML's initial Timer interval, replaced on completion.
+    expected_first_wait = 1.2 + math.random_float() * 2.0
+    expected_after_create = math.random_float()
+
+    math.random_seed(7)
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    animal = world.add(w, 11, world.cell(0, 1, 0))
+    after_create = math.random_float()
+    expect(near(animal.idle_period, expected_first_wait) &&
+        animal.wait == animal.idle_period && after_create == expected_after_create,
+        "only animal creation consumes QML's two ordered initial timer draws")
+
+    animal.walking = true
+    animal.progress = 0.99
+    animal.from_pose = world.pose(world.cell(0, 1, 0), 1.0)
+    animal.to_pose = world.pose(world.cell(1, 1, 0), 1.0)
+    math.random_seed(7)
+    expected_sitting = math.random_float() > 0.45
+    expected_delay = 3.2 + math.random_float() * 4.2
+    expected_after_hop = math.random_float()
+    math.random_seed(7)
+    _ = wildlife.step(w, 0.02)
+    after_hop = math.random_float()
+    expect(!animal.walking && animal.sitting == expected_sitting &&
+        near(animal.idle_period, expected_delay) && after_hop == expected_after_hop,
+        "a fox or cat chooses its QML post-walk pose before drawing the next delay")
+}
+
+wildlife_walk_clock(w: *world.World) {
+    world.clear(w)
+    animal = world.add(w, 10, world.cell(0, 1, 0))
+    animal.walking = true
+    animal.from_pose = world.pose(world.cell(0, 1, 0), 1.0)
+    animal.to_pose = world.pose(world.cell(1, 1, 0), 1.0)
+    _ = wildlife.step(w, 0.079)
+    expect(animal.walk_step == 0.0,
+        "the QML gait timer does not advance before its 80 ms interval")
+    _ = wildlife.step(w, 0.002)
+    expect(near(animal.walk_step, 0.64 * 3.141592653589793),
+        "the QML gait timer advances once at 80 ms")
+    _ = wildlife.step(w, 0.08)
+    expect(near(animal.walk_step, 1.28 * 3.141592653589793),
+        "the QML gait timer retains its phase across native UI ticks")
+    world.set_profile(w, 0)
+    _ = wildlife.step(w, 0.08)
+    expect(near(animal.walk_step, 1.28 * 3.141592653589793),
+        "Off stops the QML gait timer while the hop continues")
+    world.set_profile(w, 1)
+    _ = wildlife.step(w, 0.079)
+    expect(near(animal.walk_step, 1.28 * 3.141592653589793),
+        "resuming animation starts a fresh QML gait interval")
+    _ = wildlife.step(w, 0.002)
+    expect(near(animal.walk_step, 1.92 * 3.141592653589793),
+        "resumed gait advances after the restarted 80 ms interval")
+}
+
+animal_idle(w: *world.World, kind: int) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    animal = world.add(w, kind, world.cell(0, 1, 0))
+    expect(animal != null, "create an isolated animal idle fixture")
+    animal.wait = 0.0
+    w.profile = 1
+    _ = wildlife.step(w, 0.05)
+    expect(!animal.walking && animal.animal_facing == 1,
+        "an animal turns around when the QML surface scan finds no neighbor")
+    if kind == 10 {
+        expect(animal.peck > 0.0, "a chicken pecks at a dead end")
+    } else if kind == 11 || kind == 12 {
+        expect(animal.sitting, "a fox or cat toggles its sitting pose at a dead end")
+    } else {
+        expect(animal.peck == 0.0 && !animal.sitting,
+            "a sheep or pig waits without the port's extra graze animation")
+    }
+}
+
+wildlife_profile_resume(w: *world.World) {
+    world.clear(w)
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(1, 0, 0))
+    chicken = world.add(w, 10, world.cell(0, 1, 0))
+    chicken.idle_period = 5.0
+    chicken.wait = 1.0
+    world.set_profile(w, 0)
+    _ = wildlife.step(w, 0.5)
+    expect(chicken.wait == 1.0, "Off stops the wildlife one-shot timer")
+    world.set_profile(w, 1)
+    expect(chicken.wait == chicken.idle_period,
+        "resuming animation restarts the current QML wildlife timer")
+    chicken.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(chicken.walking, "start a hop before toggling the preset")
+    old_wait = chicken.wait
+    world.set_profile(w, 0)
+    world.set_profile(w, 2)
+    expect(chicken.walking && chicken.wait == old_wait,
+        "preset resumption does not restart a wander timer during an in-flight hop")
+}
+
+piece_animation_clocks(w: *world.World) {
+    world.clear(w)
+    lamp = world.add(w, catalog.LAMP, world.cell(0, 0, 0))
+    fountain = world.add(w, catalog.FOUNTAIN, world.cell(2, 0, 0))
+    tree = world.add(w, 23, world.cell(4, 0, 0))
+    world.set_profile(w, 2)
+    expect(world.advance_animations(w, 0.2, 2),
+        "High advances visible per-piece prop and tree timers")
+    expect(near(lamp.animation_time, 0.18) && near(fountain.animation_time, 0.2) &&
+        near(tree.animation_time, 0.16), "each QML timer advances by its own fired intervals")
+    world.set_profile(w, 1)
+    _ = world.advance_animations(w, 0.2, 1)
+    expect(near(lamp.animation_time, 0.18) && near(fountain.animation_time, 0.38) &&
+        near(tree.animation_time, 0.16),
+        "Low restarts each prop timer at its new interval and pauses High-only tree sway")
+    _ = world.advance_animations(w, 0.1, 1)
+    expect(near(lamp.animation_time, 0.48) && near(fountain.animation_time, 0.38),
+        "Low phases accumulate the exact QML timer interval, not continuous elapsed time")
+    world.set_profile(w, 0)
+    expect(!world.advance_animations(w, 1.0, 0) && near(lamp.animation_time, 0.48) &&
+        near(tree.animation_time, 0.16), "Off pauses each QML timer without resetting its phase")
+    later = world.add(w, catalog.LAMP, world.cell(6, 0, 0))
+    world.set_profile(w, 1)
+    expect(!world.advance_animations(w, 0.1, 1) && near(lamp.animation_time, 0.48) &&
+        near(fountain.animation_time, 0.38) && near(later.animation_time, 0.0),
+        "resuming Off starts fresh timer intervals without resetting phase")
+    _ = world.advance_animations(w, 0.08, 1)
+    expect(near(lamp.animation_time, 0.48) && near(fountain.animation_time, 0.56),
+        "the fountain's restarted 180 ms timer fires at its own boundary")
+    _ = world.advance_animations(w, 0.12, 1)
+    expect(near(lamp.animation_time, 0.78) && near(fountain.animation_time, 0.56) &&
+        near(tree.animation_time, 0.16) && near(later.animation_time, 0.3),
+        "a new prop starts its own QML timer at phase zero")
+}
+
+multi_screen_wildlife(w: *world.World) {
+    world.clear(w)
+    w.screen = "Main"
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    _ = world.add(w, 0, world.cell(1, 0, 0))
+    w.screen = "Garden"
+    chicken = world.add(w, 10, world.cell(0, 1, 0))
+    chicken.idle_period = 5.0
+    chicken.wait = 1.0
+    w.profile = 0
+    world.set_profile(w, 1)
+    expect(chicken.wait == chicken.idle_period,
+        "resuming animation restarts hidden-screen wildlife timers too")
+    chicken.wait = 0.0
+    _ = wildlife.step(w, 0.05)
+    expect(chicken.walking && chicken.screen == "Garden" &&
+        near(chicken.to_pose.cell.x, 1.0),
+        "QML wildlife on a hidden screen uses the cross-screen surface graph")
+}
+
+legacy_import(w: *world.World, file: string) {
+    legacy = "{\"animationLevel\":\"none\",\"widgets\":[{\"id\":\"b1\",\"style\":\"voxel-block-grass\",\"screen\":\"eDP-1\",\"x\":110.25,\"y\":518,\"scale\":5},{\"id\":\"b2\",\"style\":\"voxel-block-water\",\"screen\":\"eDP-1\",\"x\":110.25,\"y\":518,\"scale\":5,\"rotation\":90},{\"id\":\"c1\",\"style\":\"voxel-clock\",\"screen\":\"HDMI-A-1\",\"x\":2863,\"y\":271,\"elevation\":3,\"scale\":0.75,\"rotation\":270,\"locked\":true},{\"id\":\"air\",\"style\":\"voxel-cloud\",\"screen\":\"HDMI-A-1\",\"x\":461,\"y\":186,\"scale\":2.2}]}"
+    expect(fs.write(file, legacy) == "", "write legacy fixture")
+    expect(world.load_legacy(w, file) == "", "import legacy widget state")
+    expect(world.count(w) == 4 && w.profile == 0 && w.screen == "eDP-1", "preserve all pieces, both screens, and profile")
+    first = world.at(w, 0)
+    overlapping = world.at(w, 1)
+    expect(first.id == "b1" && near(first.size, 5.0 / 3.6) &&
+        near(first.pos.x, overlapping.pos.x) && first.pos.y == overlapping.pos.y,
+        "preserve a scaled block and overlapping positions without moving their tiers")
+    screen_x = (first.pos.x - first.pos.z) * 28.0
+    screen_y = ((first.pos.x + first.pos.z) * 0.5 - first.bottom) * 28.0
+    expect(near(screen_x, 158.25) && near(screen_y, 586), "preserve the fractional source canvas anchor")
+    expect(world.next_screen(w) && w.screen == "HDMI-A-1", "switch to original external screen")
+    clock = world.at(w, 2)
+    expect(world.shown(w, clock) && !world.shown(w, first) && clock.id == "c1" && clock.pos.y == 3 &&
+        clock.kind == catalog.CLOCK && clock.facing == 3 && clock.locked && near(clock.size, 0.75),
+        "preserve imported clock's identity, scale, lock, rotation, elevation, and screen")
+    expect(world.at(w, 3).kind == catalog.CLOUD, "preserve an original cloud")
+    expect(world.save(w, file) == "" && world.load(w, file) == "", "round-trip imported world")
+    expect(world.count(w) == 4 && w.screen == "HDMI-A-1" && world.at(w, 2).id == "c1",
+        "native format retains multiple screens and stable imported IDs")
+    expect(world.next_screen(w) && w.screen == "eDP-1", "cycle back to the first world")
+    from_legacy, native_error = world.open(w, file)
+    expect(!from_legacy && native_error == "" && w.screen == "HDMI-A-1", "identify the native format in the world picker")
+    expect(fs.write(file, legacy) == "", "restore the source fixture for the world picker")
+    from_legacy, import_error = world.open(w, file)
+    expect(from_legacy && import_error == "" && w.screen == "eDP-1", "identify the Quickshell format in the world picker")
+    expect(fs.write(file, "{broken") == "", "write broken world picker fixture")
+    _, bad_error = world.open(w, file)
+    expect(bad_error != "" && world.count(w) == 4, "leave the current world intact when the world picker selects a broken file")
+}
+
+empty_imported_screens(w: *world.World, file: string) {
+    world.clear(w)
+    w.screen = "Garden"
+    _ = world.add(w, 0, world.cell(0, 0, 0))
+    w.screen = "Patio"
+    _ = world.add(w, 1, world.cell(0, 0, 0))
+    w.screen = "Garden"
+    world.clear_pieces(w)
+    expect(world.count(w) == 0 && w.screen == "Garden",
+        "clearing a multi-screen world keeps its current empty screen")
+    expect(world.save(w, file) == "" && world.load(w, file) == "",
+        "round-trip an empty multi-screen world")
+    expect(world.count(w) == 0 && w.screen == "Garden" &&
+        world.next_screen(w) && w.screen == "Patio" && world.next_screen(w) && w.screen == "Garden",
+        "retain and cycle empty imported screens after saving and loading")
+    w.screen = "Patio"
+    piece = world.add(w, 2, world.cell(2, 0, 1))
+    expect(piece != null && piece.screen == "Patio",
+        "place new pieces on a retained empty screen")
+    expect(world.save(w, file) == "" && world.load(w, file) == "" &&
+        world.count(w) == 1 && world.at(w, 0).screen == "Patio" &&
+        world.next_screen(w) && w.screen == "Garden",
+        "keep empty screens when another screen receives new content")
+
+    old_native = "{\"version\":2,\"activeScreen\":\"Main\",\"pieces\":[{\"id\":\"main-piece\",\"style\":\"voxel-block-grass\",\"screen\":\"Main\",\"x\":0,\"y\":0,\"z\":0,\"bottom\":0},{\"id\":\"patio-piece\",\"style\":\"voxel-block-stone\",\"screen\":\"Patio\",\"x\":2,\"y\":0,\"z\":0,\"bottom\":0}] }"
+    expect(fs.write(file, old_native) == "" && world.load(w, file) == "" &&
+        world.next_screen(w) && w.screen == "Patio",
+        "derive the screen registry when loading version 2 saves")
+}
+
+legacy_catalog_import(w: *world.World, file: string) {
+    legacy = "{\"animationLevel\":\"low\",\"widgets\":["
+    for (kind = 0; kind < catalog.count(); kind++) {
+        separator = if kind == 0 { "" } else { "," }
+        screen = if kind % 2 == 0 { "Primary" } else { "Secondary" }
+        scale = catalog.default_scale(kind)
+        item = "${separator}{\"id\":\"picker-${kind}\",\"style\":\"${catalog.id(kind)}\",\"screen\":\"${screen}\",\"x\":${kind * 37},\"y\":${kind * 19},\"scale\":${scale}}"
+        legacy = string.concat(legacy, item)
+    }
+    legacy = string.concat(legacy, "]}")
+    expect(fs.write(file, legacy) == "" && world.load_legacy(w, file) == "",
+        "import every style offered by the original QML picker")
+    expect(world.count(w) == catalog.count() && w.profile == 1,
+        "keep every picker piece and the source animation profile")
+    for (kind = 0; kind < catalog.count(); kind++) {
+        part = world.at(w, kind)
+        screen = if kind % 2 == 0 { "Primary" } else { "Secondary" }
+        expect(part.id == "picker-${kind}" && part.kind == kind &&
+            part.style == catalog.id(kind) && part.screen == screen && near(part.size, 1.0),
+            "preserve source catalog identity, screen, and default scale for ${catalog.id(kind)}")
+    }
+}
+
+legacy_default_profile(w: *world.World, file: string) {
+    expect(fs.write(file, "{\"widgets\":[]}") == "" && world.load_legacy(w, file) == "",
+        "import a legacy save without an animationLevel field")
+    expect(w.profile == 1,
+        "use the original service's Low animation default when a legacy save omits its profile")
+}
+
+legacy_partial_records(w: *world.World, file: string) {
+    legacy = "{\"animationLevel\":\"high\",\"widgets\":["
+    legacy = string.concat(legacy,
+        "{\"id\":\"kept\",\"style\":\"voxel-block-stone\",\"x\":120,\"y\":180},")
+    legacy = string.concat(legacy, "{\"style\":\"voxel-block-grass\",\"x\":240,\"y\":180},")
+    legacy = string.concat(legacy, "{\"id\":\"missing-style\",\"x\":360,\"y\":180},null]}")
+    expect(fs.write(file, legacy) == "" && world.load_legacy(w, file) == "",
+        "load valid QML records when a legacy array contains malformed entries")
+    expect(world.count(w) == 1 && world.at(w, 0).id == "kept" &&
+        world.at(w, 0).style == "voxel-block-stone" && w.profile == 2,
+        "skip only legacy records the original service ignores")
+}
+
+legacy_zero_scale(w: *world.World, file: string) {
+    legacy = "{\"widgets\":[{\"id\":\"zero-scale\",\"style\":\"voxel-block-stone\",\"x\":0,\"y\":0,\"scale\":0}]}"
+    expect(fs.write(file, legacy) == "" && world.load_legacy(w, file) == "",
+        "import a legacy record with a falsy zero scale")
+    expect(world.count(w) == 1 && near(world.at(w, 0).size, 2.2 / 3.6),
+        "use QML's 2.2 default scale before applying its 0.6 minimum")
+}
+
+legacy_scale_roundtrip(w: *world.World, file: string) {
+    legacy = "{\"widgets\":[{\"id\":\"scaled\",\"style\":\"voxel-block-grass\",\"x\":0,\"y\":0,\"scale\":3.6}]}"
+    expect(fs.write(file, legacy) == "" && world.load_legacy(w, file, 1.25) == "",
+        "import a legacy world using its effective Omarchy UI scale")
+    expect(near(w.source_ui_scale, 1.25), "retain the source scale used to normalize legacy positions")
+    expect(world.save(w, file) == "" && world.load(w, file) == "",
+        "round-trip the source UI scale through the native save")
+    expect(near(w.source_ui_scale, 1.25), "preserve the source scale for later magnetic snapping")
+}
+
+legacy_unknown_style(w: *world.World, file: string) {
+    style = "voxel-prop-from-a-newer-release"
+    legacy = "{\"widgets\":[{\"id\":\"future-piece\",\"style\":\"${style}\",\"x\":20,\"y\":30,\"scale\":2.2}]}"
+    expect(fs.write(file, legacy) == "" && world.load_legacy(w, file) == "",
+        "load a legacy style this build does not recognize")
+    part = world.at(w, 0)
+    expect(world.count(w) == 1 && part.id == "future-piece" && part.kind == 0 && part.style == style,
+        "show an unknown QML style as the grass fallback and preserve its source key")
+    expect(world.save(w, file) == "" && world.load(w, file) == "",
+        "round-trip an unknown style in the native save")
+    part = world.at(w, 0)
+    expect(part.kind == 0 && part.style == style,
+        "keep the grass fallback and future style key after editing and saving")
+}
+
+main() {
+    file = os.args_get(1)
+    expect(file != "", "pass a temporary world path")
+    default_world_path()
+    w = world.new()
+    defer world.dispose(w)
+    for (kind = 0; kind < catalog.count(); kind++) {
+        expect(catalog.find(catalog.id(kind)) == kind && catalog.title(kind) != "",
+            "each picker piece must keep its catalog ID and title")
+        expected_category = if kind < 10 { 0 } else if kind < 15 { 2 } else if kind < 23 { 3 }
+            else if kind < 28 { 1 } else { 4 }
+        expect(catalog.category(kind) == expected_category,
+            "each picker piece must remain in its original category")
+        expected_scale = if expected_category == 0 || expected_category == 1 { 3.6 }
+            else if expected_category == 4 { 1.0 } else { 2.2 }
+        expect(near(catalog.default_scale(kind), expected_scale),
+            "each picker piece must keep the QML placement scale for ${catalog.id(kind)}")
+    }
+    expect(catalog.CLOUD == catalog.count() && catalog.find("cloud") == catalog.CLOUD &&
+        catalog.id(catalog.CLOUD) == "voxel-cloud",
+        "keep the legacy cloud style available outside the picker")
+    editing(w, file)
+    scaled_cluster_rotation(w)
+    island_reach(w)
+    resize_anchor(w)
+    resize_limits(w)
+    magnetic_drag(w)
+    occupied_snap(w)
+    cloud_snap(w)
+    scaled_side_snap(w)
+    scaled_top_snap(w)
+    four_side_snaps(w)
+    snap_threshold_inclusive(w)
+    group_snap_elevation_floor(w)
+    elevation_floor(w, file)
+    animals(w, file)
+    adopt_live_animal(w)
+    animal_cover_bounds(w)
+    animal_walk_reach(w)
+    wildlife_random_choice(w)
+    wildlife_random_timing(w)
+    wildlife_walk_clock(w)
+    animal_idle(w, 10)
+    animal_idle(w, 11)
+    animal_idle(w, 12)
+    animal_idle(w, 13)
+    animal_idle(w, 14)
+    wildlife_profile_resume(w)
+    piece_animation_clocks(w)
+    multi_screen_wildlife(w)
+    legacy_import(w, file)
+    empty_imported_screens(w, file)
+    legacy_catalog_import(w, file)
+    legacy_default_profile(w, file)
+    legacy_partial_records(w, file)
+    legacy_zero_scale(w, file)
+    legacy_scale_roundtrip(w, file)
+    legacy_unknown_style(w, file)
+
+    old_port = "{\"version\":1,\"animationLevel\":\"low\",\"pieces\":[{\"style\":\"voxel-block-grass\",\"x\":3,\"y\":2,\"z\":-1,\"size\":1}]}"
+    expect(fs.write(file, old_port) == "" && world.load(w, file) == "", "first standalone saves still load")
+    expect(world.occupied(w, world.cell(3, 2, -1)) != null, "preserve the first standalone save coordinates")
+    println("Voxel editing, magnetic snap, wildlife surfaces, recovery, screen simulation, timing, species behavior and facing, mixed-screen import, and save compatibility passed.")
+}
