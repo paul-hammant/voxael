@@ -13,7 +13,7 @@ if ! grep -Fq 'pair_flat_rgb' "$engine_root/src/ae3d/cpucanvas/module.ae" ||
    ! grep -Fq 'pair_mesh_color' "$engine_root/src/ae3d/cpucanvas/module.ae" ||
    ! grep -Fq 'pair_mesh_flat_rgb' "$engine_root/src/ae3d/cpucanvas/module.ae" ||
    ! grep -Fq 'new_samples' "$engine_root/src/ae3d/cpucanvas/module.ae"; then
-    echo "Apply build-support/ae3d-flat-rgb.patch and build-support/ae3d-sample-grid.patch to the selected ae3d checkout first." >&2
+    echo "The selected ae3d checkout needs pair_flat_rgb, pair_mesh_color, pair_mesh_flat_rgb, and new_samples (use the pinned revision or apply the compatibility patches)." >&2
     exit 1
 fi
 backend="$ui_root/backend"

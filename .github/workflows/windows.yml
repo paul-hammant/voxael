@@ -16,7 +16,7 @@ jobs:
     env:
       AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
       AETHER_UI_REV: b818848eca4c210d3dbb70e430ee26fc0f6e942c
-      AE3D_REV: d8c3ef5c240d802bbbab6b9275d80b6fe0ed5e58
+      AE3D_REV: 3e36351c77513baa5d35bf18873da54b5e78b8d0
       AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
       REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
       VOXEL_TEST_RENDER_SCALE: 3
@@ -55,11 +55,9 @@ jobs:
           git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
           git -C "$deps/ae3d" config core.autocrlf false
           git -C "$deps/ae3d" config core.eol lf
-          git -C "$deps/ae3d" -c core.autocrlf=false -c core.eol=lf checkout --detach "$AE3D_REV"
-          sed 's/\r$//' "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch" > "$deps/ae3d-flat-rgb.patch"
-          sed 's/\r$//' "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch" > "$deps/ae3d-sample-grid.patch"
-          git -C "$deps/ae3d" -c core.autocrlf=false apply "$deps/ae3d-flat-rgb.patch"
-          git -C "$deps/ae3d" -c core.autocrlf=false apply "$deps/ae3d-sample-grid.patch"
+          git -C "$deps/ae3d" fetch origin refs/pull/1442/head
+          test "$(git -C "$deps/ae3d" rev-parse FETCH_HEAD)" = "$AE3D_REV"
+          git -C "$deps/ae3d" -c core.autocrlf=false -c core.eol=lf checkout --detach FETCH_HEAD
           git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
           test "$(git -C "$deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
           git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$deps/rexxae"
