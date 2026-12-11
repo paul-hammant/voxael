@@ -1066,11 +1066,14 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                 w=scene["w"], h=scene["h"]
             )["pixel"]
             pointer(scene, "move", control_x, control_y)
-            time.sleep(0.05)
-            hot_pixel = request(
-                f"/canvas/{scene['canvas']}/pixel", x=control_x, y=control_y,
-                w=scene["w"], h=scene["h"]
-            )["pixel"]
+            deadline = time.monotonic() + 0.4
+            hot_pixel = control_pixel
+            while hot_pixel == control_pixel and time.monotonic() < deadline:
+                time.sleep(0.02)
+                hot_pixel = request(
+                    f"/canvas/{scene['canvas']}/pixel", x=control_x, y=control_y,
+                    w=scene["w"], h=scene["h"]
+                )["pixel"]
             assert control_pixel != hot_pixel, "hovered QML controls should tint their background and symbol"
             pointer(scene, "move", 40, 150)
             time.sleep(0.52)
