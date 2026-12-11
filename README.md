@@ -4,7 +4,7 @@ Build floating islands, plant trees, and watch wildlife explore in a standalone 
 
 ## Build and run
 
-Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The exact dependency set pinned by CI—Aether UI `b818848e`, Ae3D `d8c3ef5c`, its aephysics submodule `e15ca74c`, and Voxel's CPU color-stream, flat-RGB, and sample-grid patches—passes GTK/X11 and CPU-only Wayland gameplay and rendered regressions, plus Win32 cross-build and gameplay checks under Wine. Native macOS and FreeBSD runs and a native Windows run remain outstanding; see [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
+Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The exact dependency set pinned by CI—Aether UI `b818848e`, Ae3D `d8c3ef5c`, its aephysics submodule `e15ca74c`, and Voxel's CPU color-stream, flat-RGB, and sample-grid patches—passes GTK/X11 and CPU-only Wayland gameplay and rendered regressions, plus Win32 cross-build and gameplay checks under Wine. Hosted FreeBSD 15.1 and native Windows workflows also pass; current Linux validation is in progress and the latest AppKit run is pending. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
 
 ```sh
 tmpdeps="$(mktemp -d)"
