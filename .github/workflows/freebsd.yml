@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build and test on FreeBSD 15.0
+      - name: Build and test on FreeBSD 15.1
         uses: vmactions/freebsd-vm@v1
         with:
           release: "15.1"
