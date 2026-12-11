@@ -69,10 +69,14 @@ With a sibling `../rexxae/RexxAE` checkout, build the optional headless runner a
 
 To script the running window, pass its `VOXEL_COMMAND_DIR` and a Rexx program to `--live`. The app owns the world file in this mode; each Rexx gameplay call waits for its individual queued command to be applied and saved before the script continues. This lets Rexx scripts run alongside Python command clients and AetherUiDriver without both clients editing the save file directly.
 
+RexxAE supports loops, conditionals, and routines; the small `command.py` language is only a separate convenience client. This example uses a loop and an `IF` to build a pond-side habitat in the running world, then turns on the source's High animation preset:
+
 ```sh
 VOXEL_COMMAND_DIR=/tmp/voxel-commands ./build/voxel
-./build/voxel-script --live /tmp/voxel-commands tests/live-place.rexx
+./build/voxel-script --live /tmp/voxel-commands examples/wildlife-sanctuary.rexx
 ```
+
+`voxel-script` currently runs beside Voxel rather than inside an in-app editor; it talks to the open world through the live command queue. The sanctuary demo is intentionally self-running. An interactive guessing game would also need a host-input path from the terminal or app UI, which Voxel does not expose to Rexx yet.
 
 The offline runner edits the standalone world at the given path, or starts an empty world if the file is missing. It saves atomically after the script exits successfully. Open the resulting file in Voxel to play or continue editing. The `--live` mode instead sends each function call to the running app, waits for its reply, and leaves world-file ownership with Voxel. A live command waits up to 30 seconds; if Voxel has already claimed a timed-out command, check the app's world state before retrying. `VOXEL_ADVANCE` is available only in offline scripts. The live command client also supports `animal ID` as a read-only query for walking, progress, destination, pecking, and sitting state.
 

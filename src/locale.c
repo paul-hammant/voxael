@@ -89,6 +89,9 @@ char *voxel_localized_date(int year, int month, int day) {
 #else
 #include <wchar.h>
 #include <wctype.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 static int weekday_for(int year, int month, int day) {
     static const int offsets[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
