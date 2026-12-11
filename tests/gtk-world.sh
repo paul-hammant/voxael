@@ -6,7 +6,9 @@ sandbox=$(mktemp -d "${TMPDIR:-/tmp}/voxel-gtk-test.XXXXXX")
 export VOXEL_WORLD="$sandbox/default.json" GDK_BACKEND=x11
 unset VOXEL_IMPORT WAYLAND_DISPLAY GTK_IM_MODULE
 legacy="$sandbox/widgets.json"
-saved="$sandbox/import.json"
+# GtkFileChooserNative adds the configured .json suffix to the entered name.
+saved="$sandbox/import"
+saved_world="$saved.json"
 cat >"$legacy" <<'JSON'
 {"animationLevel":"none","widgets":[{"id":"one","style":"voxel-block-grass","screen":"Internal","x":119.4,"y":210,"scale":3.6},{"id":"two","style":"voxel-clock","screen":"External","x":419.25,"y":10,"scale":1.0}]}
 JSON
@@ -16,15 +18,27 @@ cp "$legacy" "$sandbox/original.json"
 app_pid=$!
 cleanup() {
     local result=$?
-    kill "$app_pid" 2>/dev/null || true
-    wait "$app_pid" 2>/dev/null || true
     if ((result != 0)); then
         printf 'GTK test files: %s\n' "$sandbox" >&2
+        ls -la "$sandbox" >&2
         if [[ -s "$sandbox/app.log" ]]; then cat "$sandbox/app.log" >&2; fi
+        if command -v xdotool >/dev/null 2>&1; then
+            focused=$(xdotool getwindowfocus 2>/dev/null || true)
+            if [[ -n "$focused" ]]; then
+                printf 'Focused X11 window %s: ' "$focused" >&2
+                xdotool getwindowname "$focused" >&2 || true
+            fi
+            while IFS= read -r window; do
+                printf 'Visible X11 window %s: ' "$window" >&2
+                xdotool getwindowname "$window" >&2 || true
+            done < <(xdotool search --onlyvisible --name '.' 2>/dev/null || true)
+        fi
         if [[ -s /tmp/voxel.core ]] && command -v gdb >/dev/null 2>&1; then
             gdb --batch -ex bt ./build/voxel /tmp/voxel.core >&2 || true
         fi
     fi
+    kill "$app_pid" 2>/dev/null || true
+    wait "$app_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 find_window() {
@@ -82,15 +96,15 @@ xdotool windowfocus "$chooser" key ctrl+l sleep 0.2 type --clearmodifiers "$lega
 xdotool key Return
 destination=$(find_window 'Save imported world as')
 sleep 0.4
-xdotool windowfocus "$destination" key ctrl+a
+xdotool windowfocus "$destination" key ctrl+l
 xdotool type --clearmodifiers "$saved"
 xdotool key Return
 for attempt in {1..50}; do
-    if test -s "$saved"; then break; fi
+    if test -s "$saved_world"; then break; fi
     sleep 0.1
 done
 cmp "$legacy" "$sandbox/original.json"
-python3 - "$saved" <<'PY'
+python3 - "$saved_world" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     w = json.load(f)
