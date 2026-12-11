@@ -92,11 +92,14 @@ check_world voxel-tree-oak 1
 
 xdotool key ctrl+o
 chooser=$(find_window 'Open a Voxel world')
-xdotool windowfocus "$chooser" key ctrl+l sleep 0.2 type --clearmodifiers "$legacy"
+xdotool windowfocus --sync "$chooser"
+sleep 0.2
+xdotool key ctrl+l sleep 0.2 type --clearmodifiers "$legacy"
 xdotool key Return
 destination=$(find_window 'Save imported world as')
+xdotool windowfocus --sync "$destination"
 sleep 0.4
-xdotool windowfocus "$destination" key ctrl+l
+xdotool key ctrl+l
 xdotool type --clearmodifiers "$saved"
 xdotool key Return
 for attempt in {1..50}; do
