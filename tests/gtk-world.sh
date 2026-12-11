@@ -100,7 +100,9 @@ destination=$(find_window 'Save imported world as')
 xdotool windowfocus --sync "$destination"
 sleep 0.4
 xdotool key ctrl+l
+sleep 0.2
 xdotool type --clearmodifiers "$saved"
+sleep 0.2
 xdotool key Return
 for attempt in {1..50}; do
     if test -s "$saved_world"; then break; fi
