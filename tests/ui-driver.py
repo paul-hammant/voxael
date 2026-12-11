@@ -27,7 +27,10 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
         if query:
             url += "?" + urlencode(query)
         with opener.open(Request(url, method=method), timeout=3) as response:
-            if response.headers.get_content_type() == "text/plain":
+            content_type = response.headers.get_content_type()
+            if content_type == "image/png":
+                return response.read()
+            if content_type == "text/plain":
                 return response.read().decode("ascii")
             return json.load(response)
 
@@ -87,6 +90,43 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                    if item.get("a11y_name", "").startswith(prefix)]
         assert len(matches) == 1, (prefix, matches)
         return matches[0]
+
+    def canvas_signature(target, step=4, anchor=None):
+        if sys.platform != "darwin":
+            return request(
+                f"/canvas/{target['canvas']}/pixelgrid", w=target["w"],
+                h=target["h"], step=step
+            ).splitlines()
+
+        try:
+            import io
+            from PIL import Image
+
+            screenshot = Image.open(io.BytesIO(request("/screenshot"))).convert("RGB")
+            left, top = round(target["x"]), round(target["y"])
+            return screenshot.crop((left, top, left + target["w"],
+                                    top + target["h"])).tobytes()
+        except (ImportError, OSError, URLError, ValueError):
+            pass
+
+        # AppKit currently replays the whole command buffer for every pixel
+        # read, so a dense pixelgrid request scales as canvas area times a
+        # full replay. If the AppKit window cannot be captured, sample the
+        # gameplay region through individual reads; other backends retain the
+        # denser whole-canvas signature.
+        cx, cy = target["w"] // 2, round(target["h"] * 0.53)
+        points = {(cx + dx, cy + dy)
+                  for dx in (-40, -20, 0, 20, 40)
+                  for dy in (-40, -20, 0, 20, 40)}
+        if anchor is not None:
+            ax, ay = anchor
+            points.update((ax + dx, ay + dy)
+                          for dx in (-20, 0, 20) for dy in (-20, 0, 20))
+        return tuple(request(
+            f"/canvas/{target['canvas']}/pixel", x=x, y=y,
+            w=target["w"], h=target["h"]
+        )["pixel"] for x, y in sorted(points)
+            if 0 <= x < target["w"] and 0 <= y < target["h"])
 
     def pointer(target, action, x, y):
         request(f"/canvas/{target['canvas']}/{action}", "POST", x=x, y=y)
@@ -285,8 +325,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             press("Center")
             scene = canvas("Isometric voxel world")
             def scene_pixels():
-                return request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                               h=scene["h"], step=4).splitlines()
+                return canvas_signature(scene)
 
             fitted_pixels = scene_pixels()
             press("Zoom in")
@@ -810,11 +849,9 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             selected = subprocess.run([*sender, "select", "turn-cloud"], timeout=5,
                                       check=True, capture_output=True, text=True)
             assert json.loads(selected.stdout)["value"], selected.stdout
-            cloud_before = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                   h=scene["h"], step=2)
+            cloud_before = canvas_signature(scene, step=2)
             press("Turn right")
-            cloud_after = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                  h=scene["h"], step=2)
+            cloud_after = canvas_signature(scene, step=2)
             cloud_piece, = json.loads(cloud_world.read_text())["pieces"]
             assert cloud_before != cloud_after and cloud_piece["rotation"] == 1, \
                 "an imported cloud rotates its drawing in screen space"
@@ -841,11 +878,9 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                 selected = subprocess.run([*sender, "select", piece_id], timeout=5,
                                           check=True, capture_output=True, text=True)
                 assert json.loads(selected.stdout)["value"], selected.stdout
-                prop_before = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                      h=scene["h"], step=2)
+                prop_before = canvas_signature(scene, step=2)
                 press("Turn right")
-                prop_after = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                     h=scene["h"], step=2)
+                prop_after = canvas_signature(scene, step=2)
                 prop_piece = next(item for item in json.loads(prop_turn_world.read_text())["pieces"]
                                   if item["id"] == piece_id)
                 assert prop_before != prop_after and prop_piece["rotation"] == 1, \
@@ -866,11 +901,9 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             selected = subprocess.run([*sender, "select", "group-turn-block", "island"], timeout=5,
                                       check=True, capture_output=True, text=True)
             assert json.loads(selected.stdout)["value"], selected.stdout
-            group_before = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                   h=scene["h"], step=2)
+            group_before = canvas_signature(scene, step=2)
             press("Turn right")
-            group_after = request(f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"],
-                                  h=scene["h"], step=2)
+            group_after = canvas_signature(scene, step=2)
             group_turned = json.loads(group_turn_world.read_text())["pieces"]
             assert all(piece["rotation"] == 1 for piece in group_turned), group_turned
             assert group_before != group_after, \
@@ -1053,13 +1086,9 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             assert control_pixel != hot_pixel, "hovered QML controls should tint their background and symbol"
             pointer(scene, "move", 40, 150)
             time.sleep(0.52)
-            fading_pixels = request(
-                f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"], h=scene["h"], step=4
-            ).splitlines()
+            fading_pixels = canvas_signature(scene, anchor=(raise_x, raise_y))
             time.sleep(0.14)
-            faded_pixels = request(
-                f"/canvas/{scene['canvas']}/pixelgrid", w=scene["w"], h=scene["h"], step=4
-            ).splitlines()
+            faded_pixels = canvas_signature(scene, anchor=(raise_x, raise_y))
             assert fading_pixels != faded_pixels, "hover controls should animate opacity on leave"
             deadline = time.monotonic() + 2
             while handle_visible(raise_x, raise_y):
@@ -1340,8 +1369,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                 for label in toolbar:
                     button, = request("/widgets", type="button", text=label)
                     assert button["visible"] and button["h"] > 0, (label, button)
-                narrow_pixels = request(f"/canvas/{narrow_scene['canvas']}/pixelgrid",
-                                        w=narrow_scene["w"], h=narrow_scene["h"], step=4).splitlines()
+                narrow_pixels = canvas_signature(narrow_scene)
                 assert len(set(narrow_pixels)) > 1, \
                     "the resized scene canvas should still render the staged world"
                 resize_window(1140, 760)
