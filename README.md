@@ -4,7 +4,7 @@ Build floating islands, plant trees, and watch wildlife explore in a standalone 
 
 ## Build and run
 
-Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `b818848e` and Ae3D PR #1442 head `3e36351c`, which includes the CPU-canvas flat-RGB and sample-grid support Voxel uses. That exact Ae3D head and its aephysics submodule `e15ca74c` passed local GTK/X11, CPU-only Wayland, and Win32-under-Wine gameplay integration. Hosted workflow results for this new pin are pending. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
+Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `b818848e` and Ae3D PR #1442 head `3e36351c`, which includes the CPU-canvas flat-RGB and sample-grid support Voxel uses. That exact Ae3D head and its aephysics submodule `e15ca74c` passed local GTK/X11, CPU-only Wayland, and Win32-under-Wine gameplay integration. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
 
 ```sh
 tmpdeps="$(mktemp -d)"
