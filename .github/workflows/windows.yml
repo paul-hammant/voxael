@@ -56,8 +56,10 @@ jobs:
           git -C "$deps/ae3d" config core.autocrlf false
           git -C "$deps/ae3d" config core.eol lf
           git -C "$deps/ae3d" -c core.autocrlf=false -c core.eol=lf checkout --detach "$AE3D_REV"
-          git -C "$deps/ae3d" -c core.autocrlf=false apply "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch"
-          git -C "$deps/ae3d" -c core.autocrlf=false apply "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch"
+          sed 's/\r$//' "$GITHUB_WORKSPACE/build-support/ae3d-flat-rgb.patch" > "$deps/ae3d-flat-rgb.patch"
+          sed 's/\r$//' "$GITHUB_WORKSPACE/build-support/ae3d-sample-grid.patch" > "$deps/ae3d-sample-grid.patch"
+          git -C "$deps/ae3d" -c core.autocrlf=false apply "$deps/ae3d-flat-rgb.patch"
+          git -C "$deps/ae3d" -c core.autocrlf=false apply "$deps/ae3d-sample-grid.patch"
           git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
           test "$(git -C "$deps/ae3d/deps/aephysics" rev-parse HEAD)" = "$AEPHYSICS_REV"
           git clone --no-checkout https://github.com/aether-lang-dev/RexxAE.git "$deps/rexxae"
