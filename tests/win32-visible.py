@@ -1,4 +1,4 @@
-"""Drive the mapped Win32 window under Wine and verify its rendered world."""
+"""Drive the mapped Win32 window under Wine; verify rendering, hover and gameplay."""
 
 import argparse
 import io
@@ -26,7 +26,9 @@ def run(executable):
                    WINEDEBUG="-all")
         world = directory / "world.json"
         world.write_text(json.dumps({"version": 2, "animationLevel": "none", "pieces": [
-            {"id": "visible-grass", "style": "voxel-block-grass", "x": 0,
+            {"id": "hover-grass", "style": "voxel-block-grass", "x": 0,
+             "y": 0, "z": 0, "bottom": 0, "size": 1},
+            {"id": "hover-stone", "style": "voxel-block-stone", "x": 1,
              "y": 0, "z": 0, "bottom": 0, "size": 1},
         ]}))
         win_world = subprocess.check_output(
@@ -100,15 +102,72 @@ def run(executable):
                 def drive(path, **query):
                     return request(path, "POST", **query)
 
-                drive(f"/canvas/{scene['canvas']}/click", x=scene["w"] / 2,
-                      y=scene["h"] * 0.53 - 11)
+                def cursor_in_window(x, y):
+                    subprocess.run(
+                        ["xdotool", "mousemove", "--sync", "--window", visible_windows[0],
+                         str(round(x)), str(round(y))],
+                        check=True, timeout=5,
+                    )
+
+                def hover_handle_visible(x, y):
+                    for dy in (0, -2, 2):
+                        for dx in (0, -2, 2):
+                            pixel = request(
+                                f"/canvas/{scene['canvas']}/pixel", x=round(x) + dx,
+                                y=round(y) + dy, w=scene["w"], h=scene["h"]
+                            )["pixel"]
+                            red, green, blue = ((pixel >> shift) & 255
+                                                for shift in (16, 8, 0))
+                            if red > 180 and ((green > 180 and blue > 150) or
+                                              (red > green * 1.4 and blue > green * 1.2)):
+                                return True
+                    return False
+
+                cx, cy = scene["w"] / 2, scene["h"] * 0.53
+                # AetherUiDriver delivers the canvas move callback directly;
+                # move the real X11 cursor to the same point so Win32's
+                # fallback poll sees it inside the canvas. Then leave without
+                # another canvas event, which is the callback gap being
+                # covered here.
+                island_x, island_y = cx + 50, cy - 30
+                drive(f"/canvas/{scene['canvas']}/move", x=island_x, y=island_y)
+                cursor_in_window(scene["x"] + island_x, scene["y"] + island_y)
+                island_control = (cx + 100, cy - 78)
+                deadline = time.monotonic() + 1.0
+                while not hover_handle_visible(*island_control):
+                    assert time.monotonic() < deadline, \
+                        "mapped Win32 hover did not show its island handle"
+                    time.sleep(0.02)
+
+                hover_x, hover_y = cx - 22, cy - 22
+                raise_x, raise_y = cx - 74, cy - 52
+                drive(f"/canvas/{scene['canvas']}/move", x=hover_x, y=hover_y)
+                cursor_in_window(scene["x"] + hover_x, scene["y"] + hover_y)
+                deadline = time.monotonic() + 1.0
+                while not hover_handle_visible(raise_x, raise_y):
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(
+                            "mapped Win32 hover did not show its Raise handle: "
+                            f"scene={scene!r}, hover=({hover_x}, {hover_y})"
+                        )
+                    time.sleep(0.02)
+                cursor_in_window(scene["x"] + scene["w"] + 40, scene["y"] + 30)
+                deadline = time.monotonic() + 2.0
+                while hover_handle_visible(raise_x, raise_y) or hover_handle_visible(*island_control):
+                    assert time.monotonic() < deadline, \
+                        "Win32 hover poll did not clear the handle after the real cursor left"
+                    time.sleep(0.03)
+                print("Mapped Win32 cursor hover and leave grace period passed.")
+
+                drive(f"/canvas/{scene['canvas']}/click", x=hover_x, y=hover_y)
                 raise_button, = [item for item in widgets
                                  if item.get("type") == "button" and item.get("text") == "Raise"]
                 drive(f"/widget/{raise_button['id']}/click")
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
                     saved = json.loads(world.read_text())
-                    if saved["pieces"][0]["y"] == 1:
+                    grass = next(piece for piece in saved["pieces"] if piece["id"] == "hover-grass")
+                    if grass["y"] == 1:
                         break
                     if process.poll() is not None:
                         raise RuntimeError("Win32 Voxel exited during mapped scene editing")
@@ -126,7 +185,7 @@ def run(executable):
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
                     saved = json.loads(world.read_text())
-                    if len(saved["pieces"]) == 2:
+                    if len(saved["pieces"]) == 3:
                         break
                     if process.poll() is not None:
                         raise RuntimeError("Win32 Voxel exited during preview placement")

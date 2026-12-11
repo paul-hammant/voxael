@@ -195,7 +195,7 @@ python3 tests/ui-driver.py --wine
 python3 tests/ui-driver.py --wine --live-rexx
 ```
 
-To verify the ordinary Win32 production window under Wine, install Xvfb, xdotool, ImageMagick, and Pillow. This launches the non-driver executable on a saved world and checks that the mapped window paints its grass block. The mapped AetherUiDriver check then confirms scene selection, **Raise**, preview navigation, and placement:
+To verify the ordinary Win32 production window under Wine, install Xvfb, xdotool, ImageMagick, and Pillow. This launches the non-driver executable on a saved world and checks that the mapped window paints its grass block. The mapped AetherUiDriver check confirms scene selection, hover handles appearing and clearing as the real cursor enters and leaves the canvas, **Raise**, preview navigation, and placement:
 
 ```sh
 xvfb-run -a env VOXEL_TEST_RENDER_SCALE=3 python3 tests/win32-production.py
