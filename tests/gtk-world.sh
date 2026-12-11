@@ -21,6 +21,9 @@ cleanup() {
     if ((result != 0)); then
         printf 'GTK test files: %s\n' "$sandbox" >&2
         if [[ -s "$sandbox/app.log" ]]; then cat "$sandbox/app.log" >&2; fi
+        if [[ -s /tmp/voxel.core ]] && command -v gdb >/dev/null 2>&1; then
+            gdb --batch -ex bt ./build/voxel /tmp/voxel.core >&2 || true
+        fi
     fi
 }
 trap cleanup EXIT

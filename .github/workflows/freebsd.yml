@@ -29,7 +29,7 @@ jobs:
           release: "15.1"
           envs: AETHER_REV AETHER_UI_REV AE3D_REV AEPHYSICS_REV REXXAE_REV
           prepare: |
-            pkg install -y bash curl git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
+            pkg install -y bash curl gdb git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
           run: |
             set -eu
             Xvfb :99 -screen 0 1366x900x24 >/tmp/voxel-xvfb.log 2>&1 &
@@ -38,6 +38,8 @@ jobs:
             sleep 2
             if ! kill -0 "$xvfb_pid"; then cat /tmp/voxel-xvfb.log; exit 1; fi
             export DISPLAY=:99
+            sysctl kern.corefile=/tmp/%N.core
+            ulimit -c unlimited
             deps="$HOME/voxel-deps"
             mkdir -p "$deps"
             git clone https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"

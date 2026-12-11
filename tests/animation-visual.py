@@ -153,7 +153,11 @@ def run(directory):
             def moving(frames):
                 return {name for name in regions if len({frame[name] for frame in frames}) > 1}
 
-            low_frames = sample()
+            # Campfire embers move through a 1.2 s cycle and the scene's
+            # animation timer advances in 0.18 s steps. Cover more than a
+            # full cycle so the color check does not depend on when the
+            # hosted window happened to start relative to that cycle.
+            low_frames = sample(number=8)
             low = moving(low_frames)
             def visible_colors(style, frames=low_frames):
                 return set().union(*(set(zip(frame[style][0::3], frame[style][1::3],
