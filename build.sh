@@ -25,10 +25,10 @@ if [[ "${AETHER_UI_WITH_DRIVER:-0}" == 1 ]]; then
 fi
 sources=(--extra "$backend/$control" --extra "$backend/aether_ui_system_extras.c"
     --extra "src/pointer.c" --extra "src/locale.c")
-target_flags=()
+target_flag=""
 if [[ -n "${VOXEL_TARGET:-}" ]]; then
     case "$VOXEL_TARGET" in
-        x86_64-windows) target_flags=("--target=$VOXEL_TARGET") ;;
+        x86_64-windows) target_flag="--target=$VOXEL_TARGET" ;;
         *) echo "Unsupported Voxel cross target: $VOXEL_TARGET" >&2; exit 1 ;;
     esac
 fi
@@ -78,6 +78,8 @@ mkdir -p build
 export AETHER_CACHE_DIR="${AETHER_CACHE_DIR:-$PWD/build/cache}"
 export AETHER_CFLAGS_EXTRA="${AETHER_CFLAGS_EXTRA:-} $cflags"
 export AETHER_LDFLAGS_EXTRA="${AETHER_LDFLAGS_EXTRA:-} $ldflags"
-"$compiler" build src/main.ae \
+build_args=(build src/main.ae \
     --lib "$ui_root" --lib "$engine_root/src" --lib "$engine_root/deps/aephysics" \
-    "${sources[@]}" "${target_flags[@]}" -o "$output" "$@"
+    "${sources[@]}")
+if [[ -n "$target_flag" ]]; then build_args+=("$target_flag"); fi
+"$compiler" "${build_args[@]}" -o "$output" "$@"

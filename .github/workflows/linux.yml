@@ -63,10 +63,10 @@ jobs:
 
       - name: Run GTK gameplay and legacy-save regressions
         run: |
-          python3 tests/ui-driver.py build/voxel-test --live-rexx
-          VOXEL_TEST_RENDER_SCALE=1 python3 tests/ui-driver.py build/voxel-test
-          python3 tests/legacy-autodiscovery.py
-          python3 tests/theme-appearance.py
+          xvfb-run -a python3 tests/ui-driver.py build/voxel-test --live-rexx
+          xvfb-run -a env VOXEL_TEST_RENDER_SCALE=1 python3 tests/ui-driver.py build/voxel-test
+          xvfb-run -a python3 tests/legacy-autodiscovery.py
+          xvfb-run -a python3 tests/theme-appearance.py
           python3 tests/script-world.py
 
       - name: Run full gameplay suite on CPU-only Wayland

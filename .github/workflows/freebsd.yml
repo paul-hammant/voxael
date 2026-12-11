@@ -26,7 +26,7 @@ jobs:
       - name: Build and test on FreeBSD 15.0
         uses: vmactions/freebsd-vm@v1
         with:
-          release: "15.0"
+          release: "15.1"
           envs: AETHER_REV AETHER_UI_REV AE3D_REV AEPHYSICS_REV REXXAE_REV
           prepare: |
             pkg install -y bash curl git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
