@@ -205,6 +205,7 @@ reload_external_file(app: *App) -> bool {
         app.view.dragging = false
         app.view.placing = false
         app.view.hover_id = ""
+        cancel_hover_poll(app)
         app.hover_until = 0
         app.view.time = 0.0
         app.view.wind_time = 0.0
@@ -238,6 +239,7 @@ reload_external_file(app: *App) -> bool {
     app.view.dragging = false
     app.view.placing = false
     app.view.hover_id = ""
+    cancel_hover_poll(app)
     app.hover_until = 0
     app.view.time = 0.0
     app.view.wind_time = 0.0
@@ -334,6 +336,7 @@ open_world(app: *App) {
     app.dragging = 0
     app.view.dragging = false
     app.view.hover_id = ""
+    cancel_hover_poll(app)
     app.hover_until = 0
     app.view.time = 0.0
     app.view.wind_time = 0.0
@@ -392,6 +395,7 @@ run_command(app: *App, payload: string) -> (string, string) {
     commit(app)
     if name == "VOXEL_NEXT_WORLD" {
         app.view.hover_id = ""
+        cancel_hover_poll(app)
         display_screen(app)
         center(app)
     } else if name == "VOXEL_CLEAR" {
@@ -399,6 +403,7 @@ run_command(app: *App, payload: string) -> (string, string) {
         app.cluster = false
         app.view.placing = false
         app.view.hover_id = ""
+        cancel_hover_poll(app)
         app.hover_until = 0
         show_tool(app)
         display_screen(app)
@@ -453,7 +458,10 @@ poll_commands(app: *App) {
 tool(app: *App, brush: int, cluster: bool) {
     app.brush = brush
     app.view.placing = brush >= 0
-    if brush >= 0 { app.view.hover_id = "" }
+    if brush >= 0 {
+        app.view.hover_id = ""
+        cancel_hover_poll(app)
+    }
     app.cluster = cluster
     app.reset_kind = 0
     world.select(app.world, app.world.anchor, cluster)
@@ -469,6 +477,7 @@ right_click(app: *App, x: float, y: float) {
     world.select(app.world, null, false)
     app.dragging = 0
     app.view.hover_id = ""
+    cancel_hover_poll(app)
     app.hover_until = 0
     status(app, "Selection cleared.")
     diorama.draw(app.view, app.world)
@@ -649,6 +658,7 @@ press(app: *App, x: float, y: float) {
     if hit.piece == null {
         world.select(app.world, null, false)
         app.view.hover_id = ""
+        cancel_hover_poll(app)
         status(app, "Drag empty sky to pan.")
         app.dragging = 1
     } else {
@@ -664,10 +674,24 @@ press(app: *App, x: float, y: float) {
     diorama.draw(app.view, app.world)
 }
 
+schedule_hover_poll(app: *App) {
+    if app.view.hover_id != "" && app.hover_timer == 0 {
+        app.hover_timer = ui.timer(100) callback { poll_hover(app) }
+    }
+}
+
+cancel_hover_poll(app: *App) {
+    if app.hover_timer != 0 {
+        ui.timer_cancel(app.hover_timer)
+        app.hover_timer = 0
+    }
+}
+
 expire_hover(app: *App) {
     if app.view.hover_id != "" && app.hover_until == 0 {
         app.hover_until = os.now_monotonic_ms() + 500
     }
+    schedule_hover_poll(app)
 }
 
 track_hover(app: *App, x: float, y: float) {
@@ -676,21 +700,28 @@ track_hover(app: *App, x: float, y: float) {
     // Keep the target while the pointer crosses to its controls or border.
     if handles.hit(&v.hover_controls, x, y) >= 0 || handles.hit(&v.island_controls, x, y) >= 0 {
         app.hover_until = 0
+        schedule_hover_poll(app)
         return
     }
     hovered = diorama.pick(v, app.world, x, y).piece
     if hovered != null {
         app.hover_until = 0
         diorama.set_hover(v, app.world, hovered)
+        schedule_hover_poll(app)
     } else if diorama.over_hover(v, x, y) {
         app.hover_until = 0
+        schedule_hover_poll(app)
     } else {
         expire_hover(app)
     }
 }
 
 poll_hover(app: *App) {
-    if app.view.hover_id == "" || app.dragging != 0 { return }
+    if app.view.hover_id == "" {
+        cancel_hover_poll(app)
+        return
+    }
+    if app.dragging != 0 { return }
     when target.os == "windows" {
         if !app.headless && app.pointer_inside {
             x = 0.0
@@ -704,6 +735,7 @@ poll_hover(app: *App) {
     if app.hover_until > 0 && os.now_monotonic_ms() >= app.hover_until {
         app.hover_until = 0
         diorama.set_hover(app.view, app.world, null)
+        cancel_hover_poll(app)
     }
 }
 
@@ -939,6 +971,7 @@ cycle_screen(app: *App) {
     app.dragging = 0
     app.view.dragging = false
     app.view.hover_id = ""
+    cancel_hover_poll(app)
     display_screen(app)
     commit(app)
     center(app)
@@ -960,6 +993,7 @@ reset(app: *App, kind: int) {
     app.dragging = 0
     app.view.dragging = false
     app.view.hover_id = ""
+    cancel_hover_poll(app)
     app.view.time = 0.0
     app.view.wind_time = 0.0
     app.view.rustle_id = ""
@@ -1567,7 +1601,6 @@ main() {
         if app.pending { save(app) }
         diorama.draw(app.view, app.world)
         schedule_tick(app)
-        app.hover_timer = ui.timer(100) callback { poll_hover(app) }
         if app.command_dir != "" {
             queue_error = fs.mkdir_p(app.command_dir)
             if queue_error == "" {
@@ -1578,7 +1611,7 @@ main() {
         }
     }
     ui.timer_cancel(app.animation_timer)
-    ui.timer_cancel(app.hover_timer)
+    cancel_hover_poll(app)
     if app.command_timer != 0 { ui.timer_cancel(app.command_timer) }
     save(app)
     ui.canvas_clear(app.view.canvas)
