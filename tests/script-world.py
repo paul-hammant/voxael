@@ -83,6 +83,21 @@ with wine_runtime as configured_wine_env, TemporaryDirectory(prefix="voxel-scrip
         assert all(abs(value - target) < 1e-9 for value, target in zip(actual, expected)), \
             (actual, expected, piece)
 
+    restoration = directory / "restoration.json"
+    run_script("examples/island-restoration.rexx", restoration,
+               check=True, timeout=15)
+    restored = json.loads(restoration.read_text())
+    restored_styles = [piece["style"] for piece in restored["pieces"]]
+    assert len(restored_styles) == 22 and restored["animationLevel"] == "high", restored
+    for style, count in (
+            ("voxel-block-grass", 13), ("voxel-block-water", 1),
+            ("voxel-block-stone", 1), ("voxel-tree-oak", 1),
+            ("voxel-tree-sakura", 1), ("voxel-prop-flowers", 1),
+            ("voxel-prop-bridge", 1),
+            ("voxel-prop-stepping-stones", 1),
+            ("voxel-animal-chicken", 1), ("voxel-animal-sheep", 1)):
+        assert restored_styles.count(style) == count, (style, count, restored_styles)
+
     habitat = directory / "habitat.json"
     run_script("tests/wildlife.rexx", habitat, check=True, timeout=15)
     chicken = json.loads(habitat.read_text())["pieces"][-1]
