@@ -1,7 +1,6 @@
 """Drive the mapped Win32 window under Wine; verify rendering, hover and gameplay."""
 
 import argparse
-import io
 import json
 import os
 from pathlib import Path
@@ -89,14 +88,36 @@ def run(executable):
                 assert visible_windows, "Wine did not map a visible Voxel window"
 
                 scene = scenes[0]
-                frame = Image.open(io.BytesIO(request("/screenshot"))).convert("RGB")
                 capture_path = os.environ.get("VOXEL_VISIBLE_SCREENSHOT")
+                screenshot = directory / "window.png"
+                frame = None
+                grass_pixels = 0
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    for window in visible_windows:
+                        capture = subprocess.run(
+                            ["import", "-window", window, str(screenshot)],
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        if capture.returncode != 0:
+                            continue
+                        with Image.open(screenshot) as image:
+                            frame = image.convert("RGB")
+                        grass_pixels = sum(
+                            1 for pixel in frame.getdata() if pixel == (34, 197, 94)
+                        )
+                        if frame.width >= scene["w"] and frame.height >= scene["h"] \
+                                and grass_pixels >= 100:
+                            break
+                    if frame is not None and grass_pixels >= 100:
+                        break
+                    time.sleep(0.1)
+                assert frame is not None and frame.width >= scene["w"] \
+                    and frame.height >= scene["h"], (None if frame is None else frame.size, scene)
+                assert grass_pixels >= 100, \
+                    f"mapped Win32 screenshot lacks the Grass block ({grass_pixels} pixels)"
                 if capture_path:
                     frame.save(capture_path)
-                assert frame.width >= scene["w"] and frame.height >= scene["h"], \
-                    (frame.size, scene)
-                assert (34, 197, 94) in set(frame.getdata()), \
-                    "mapped Win32 screenshot lacks the Grass block"
                 print(f"Mapped Win32 window rendered its world ({frame.width}×{frame.height}).")
 
                 def drive(path, **query):
