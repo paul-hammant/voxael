@@ -209,46 +209,28 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
 
             preview = canvas("Catalog preview")
             time.sleep(0.25)
-            preview_pixels = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            preview_pixels = canvas_signature(preview, step=3)
             focused_key(preview, "Right")
             time.sleep(0.25)
-            stone_preview = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            stone_preview = canvas_signature(preview, step=3)
             assert stone_preview != preview_pixels, \
                 "Right on the focused catalog preview should browse to the next item"
             focused_key(preview, "Left")
             time.sleep(0.25)
-            left_preview = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            left_preview = canvas_signature(preview, step=3)
             assert left_preview == preview_pixels, \
                 "Left should return to the previous catalog item"
             focused_key(preview, "Right")
             time.sleep(0.25)
-            stone_preview = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            stone_preview = canvas_signature(preview, step=3)
             focused_key(preview, "Down")
             time.sleep(0.25)
-            tree_preview = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            tree_preview = canvas_signature(preview, step=3)
             assert tree_preview != stone_preview, \
                 "Down on the focused catalog preview should switch to the next category"
             focused_key(preview, "Up")
             time.sleep(0.25)
-            initial_preview = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            initial_preview = canvas_signature(preview, step=3)
             assert initial_preview == preview_pixels, \
                 "Up should return to the original category and its first catalog item"
             print("AetherUiDriver confirmed preview arrow-key item and category navigation.")
@@ -281,16 +263,10 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             assert not world.exists(), "choosing a swatch should not create a world save"
             preview_frames = []
             for _ in range(12):
-                preview_frames.append(request(
-                    f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                    h=preview["h"], step=3
-                ).splitlines())
+                preview_frames.append(canvas_signature(preview, step=3))
                 time.sleep(0.012)
             time.sleep(0.24)
-            preview_settled = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            preview_settled = canvas_signature(preview, step=3)
             assert any(frame != preview_settled for frame in preview_frames), \
                 "changing the catalog item should animate the preview into its settled pose"
             highlighted = request(f"/canvas/{face['canvas']}/pixelgrid", w=face["w"],
@@ -307,16 +283,10 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             press("Stone")
             placement_frames = []
             for _ in range(12):
-                placement_frames.append(request(
-                    f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                    h=preview["h"], step=3
-                ).splitlines())
+                placement_frames.append(canvas_signature(preview, step=3))
                 time.sleep(0.012)
             time.sleep(0.20)
-            placement_settled = request(
-                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
-                h=preview["h"], step=3
-            ).splitlines()
+            placement_settled = canvas_signature(preview, step=3)
             assert any(frame != placement_settled for frame in placement_frames), \
                 "placing the selected item should replay the preview spring feedback"
             piece, = json.loads(world.read_text())["pieces"]
