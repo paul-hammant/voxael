@@ -209,28 +209,46 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
 
             preview = canvas("Catalog preview")
             time.sleep(0.25)
-            preview_pixels = canvas_signature(preview, step=3)
+            preview_pixels = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             focused_key(preview, "Right")
             time.sleep(0.25)
-            stone_preview = canvas_signature(preview, step=3)
+            stone_preview = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             assert stone_preview != preview_pixels, \
                 "Right on the focused catalog preview should browse to the next item"
             focused_key(preview, "Left")
             time.sleep(0.25)
-            left_preview = canvas_signature(preview, step=3)
+            left_preview = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             assert left_preview == preview_pixels, \
                 "Left should return to the previous catalog item"
             focused_key(preview, "Right")
             time.sleep(0.25)
-            stone_preview = canvas_signature(preview, step=3)
+            stone_preview = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             focused_key(preview, "Down")
             time.sleep(0.25)
-            tree_preview = canvas_signature(preview, step=3)
+            tree_preview = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             assert tree_preview != stone_preview, \
                 "Down on the focused catalog preview should switch to the next category"
             focused_key(preview, "Up")
             time.sleep(0.25)
-            initial_preview = canvas_signature(preview, step=3)
+            initial_preview = request(
+                f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
+                h=preview["h"], step=3
+            ).splitlines()
             assert initial_preview == preview_pixels, \
                 "Up should return to the original category and its first catalog item"
             print("AetherUiDriver confirmed preview arrow-key item and category navigation.")
