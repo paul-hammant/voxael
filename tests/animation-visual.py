@@ -269,7 +269,9 @@ def run(directory):
                     has_stroke_blend(bridge_colors, color) or \
                     has_covered_color(bridge_colors, color), ("prop-bridge", color)
             stones_colors = visible_colors("prop-stepping-stones")
-            for color, tolerance in (((148, 163, 184), 24), ((34, 197, 94), 80)):
+            # The two moss patches are subpixel in this dense panorama at 1×.
+            # Check their source color in the isolated detail scene below.
+            for color, tolerance in (((148, 163, 184), 24),):
                 assert has_near_color(stones_colors, color, tolerance), \
                     ("prop-stepping-stones", color,
                      nearest_channel_error(stones_colors, color))
@@ -357,10 +359,10 @@ def run(directory):
                 process.wait()
 
 
-def run_tree_palettes(directory):
-    """Check QML tree palette details in a viewport large enough to resolve them."""
+def run_source_detail_palettes(directory):
+    """Check small source palette details in a viewport large enough to resolve them."""
     styles = ("tree-sakura", "tree-oak", "tree-autumn", "tree-pine", "tree-birch",
-              "prop-lamp")
+              "prop-lamp", "prop-stepping-stones")
     distance = 3.0
     pieces = []
     for index, style in enumerate(styles):
@@ -446,6 +448,14 @@ def run_tree_palettes(directory):
                         (style, "stone base", (51, 65, 85),
                          nearest_channel_error(colors, (51, 65, 85)))
                     continue
+                if style == "prop-stepping-stones":
+                    for description, color in (
+                            ("rock face", (148, 163, 184)),
+                            ("QML moss", (34, 197, 94))):
+                        assert has_near_color(colors, color), \
+                            (style, description, color,
+                             nearest_channel_error(colors, color))
+                    continue
                 assert has_covered_color(colors, canopy[style]), \
                     (style, "canopy", canopy[style],
                      nearest_channel_error(colors, canopy[style]))
@@ -479,7 +489,7 @@ def run_tree_palettes(directory):
                         abs(moss_y - source_y) < 0.26 * zoom, \
                         ("Birch moss must remain at its QML canvas position",
                          (moss_x, moss_y), (source_x, source_y), zoom)
-            print("Isolated-scale AetherUiDriver checks passed for five QML tree palettes/details and the lamp palette.")
+            print("Isolated-scale AetherUiDriver checks passed for five QML tree palettes/details, the lamp, and stepping-stone moss.")
         except Exception:
             print(log.read_text())
             raise
@@ -797,7 +807,7 @@ if __name__ == "__main__":
             run_tree_rustle(Path(temporary))
         else:
             run(Path(temporary))
-            run_tree_palettes(Path(temporary))
+            run_source_detail_palettes(Path(temporary))
             run_isolated_prop_motion(Path(temporary), "prop-lamp")
             run_isolated_prop_motion(Path(temporary), "prop-fountain")
             run_isolated_prop_motion(Path(temporary), "prop-campfire")
