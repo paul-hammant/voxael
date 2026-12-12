@@ -15,9 +15,10 @@ jobs:
     timeout-minutes: 45
     env:
       AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
-      AETHER_UI_REV: 5916ddc5eb06ad60c90fab382d97ed721c7a945e
-      AE3D_REV: 3e36351c77513baa5d35bf18873da54b5e78b8d0
-      AEPHYSICS_REV: e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+      AETHER_UI_REV: 466fb5daddea2747637689923414eaf06b95bedd
+      AE3D_REF: refs/heads/main
+      AE3D_REV: ee69c46b044e7cb43b68642f4dbbf7be52534d95
+      AEPHYSICS_REV: 4063540c481cd6bf63a16bad61bd7dac492b760c
       REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
 
     steps:
@@ -29,7 +30,7 @@ jobs:
           git clone https://github.com/aether-lang-dev/aether-ui.git "$RUNNER_TEMP/voxel-deps/aether-ui"
           git -C "$RUNNER_TEMP/voxel-deps/aether-ui" checkout --detach "$AETHER_UI_REV"
           git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$RUNNER_TEMP/voxel-deps/ae3d"
-          git -C "$RUNNER_TEMP/voxel-deps/ae3d" fetch origin refs/pull/1442/head
+          git -C "$RUNNER_TEMP/voxel-deps/ae3d" fetch origin "$AE3D_REF"
           test "$(git -C "$RUNNER_TEMP/voxel-deps/ae3d" rev-parse FETCH_HEAD)" = "$AE3D_REV"
           git -C "$RUNNER_TEMP/voxel-deps/ae3d" checkout --detach FETCH_HEAD
           git -C "$RUNNER_TEMP/voxel-deps/ae3d" submodule update --init --depth 1 deps/aephysics

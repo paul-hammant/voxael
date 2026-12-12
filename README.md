@@ -4,19 +4,19 @@ Build floating islands, plant trees, and watch wildlife explore in a standalone 
 
 ## Build and run
 
-Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `5916ddc5` and Ae3D PR #1442 head `3e36351c`, which includes the CPU-canvas flat-RGB and sample-grid support Voxel uses. That exact Ae3D head and its aephysics submodule `e15ca74c` passed local GTK/X11, CPU-only Wayland, and Win32-under-Wine gameplay integration. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
+Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `466fb5da` and Ae3D main `ee69c46b` with aephysics `4063540c`; Ae3D main includes the merged PR #1442 CPU-canvas flat-RGB and sample-grid support. This exact dependency set passed GTK/X11, CPU-only Wayland, mapped Wayland gameplay, rendered-frame checks, and Win32-under-Wine gameplay locally. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
 
 ```sh
 tmpdeps="$(mktemp -d)"
 trap 'rm -rf "$tmpdeps"' EXIT
 git clone https://github.com/aether-lang-dev/aether-ui.git "$tmpdeps/aether-ui"
-git -C "$tmpdeps/aether-ui" checkout --detach 5916ddc5eb06ad60c90fab382d97ed721c7a945e
+git -C "$tmpdeps/aether-ui" checkout --detach 466fb5daddea2747637689923414eaf06b95bedd
 git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$tmpdeps/ae3d"
-git -C "$tmpdeps/ae3d" fetch origin refs/pull/1442/head
-test "$(git -C "$tmpdeps/ae3d" rev-parse FETCH_HEAD)" = 3e36351c77513baa5d35bf18873da54b5e78b8d0
+git -C "$tmpdeps/ae3d" fetch origin refs/heads/main
+test "$(git -C "$tmpdeps/ae3d" rev-parse FETCH_HEAD)" = ee69c46b044e7cb43b68642f4dbbf7be52534d95
 git -C "$tmpdeps/ae3d" checkout --detach FETCH_HEAD
 git -C "$tmpdeps/ae3d" submodule update --init deps/aephysics
-test "$(git -C "$tmpdeps/ae3d/deps/aephysics" rev-parse HEAD)" = e15ca74c5bce8bccdb9e949fc352b7af1d4b8ea5
+test "$(git -C "$tmpdeps/ae3d/deps/aephysics" rev-parse HEAD)" = 4063540c481cd6bf63a16bad61bd7dac492b760c
 AETHER_AE=/path/to/ae AETHER_UI_ROOT="$tmpdeps/aether-ui" AE3D_ROOT="$tmpdeps/ae3d" ./build.sh
 ./build/voxel
 ```
@@ -29,7 +29,7 @@ Replace `/path/to/ae` with an Aether 0.975.0 or newer compiler. Run `build/voxel
 | macOS | Xcode command line tools |
 | Windows | MSYS2 / MinGW |
 
-The Voxel renderer uses the ae3d CPU canvas and does not need GLFW, Vulkan, or hardware GPU acceleration. The full AetherUiDriver gameplay suite passes locally on Linux with GTK4 over X11 and through a CPU-only Weston/Pixman Wayland compositor; the driver also checks mapped Wayland gameplay and 1×, 2×, and 3× CPU render quality. The ordinary production app renders saved worlds in real Wayland windows at all three scales. Win32 production and AetherUiDriver builds run under Wine, including native dialogs and mapped-window gameplay. The latest local AetherUiDriver rerun against Aether 0.979.0 and Ae3D PR #1442 passed the full GTK/X11 gameplay suite with AetherUiDriver, RexxAE, and Python issuing concurrent actions to one app; `tests/script-world.py` also passed, including the island-restoration demo. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. Native AppKit, Windows, and FreeBSD coverage is configured in the platform workflows, with results recorded in `PORTING.md` when available. The shared world/gameplay regression executable also cross-builds for Linux ARM64 (glibc and musl), Linux x86-64 musl, macOS x86-64 and ARM64, and FreeBSD x86-64 and ARM64.
+The Voxel renderer uses the ae3d CPU canvas and does not need GLFW, Vulkan, or hardware GPU acceleration. The full AetherUiDriver gameplay suite passes locally on Linux with GTK4 over X11 and through a CPU-only Weston/Pixman Wayland compositor; the driver also checks mapped Wayland gameplay and 1×, 2×, and 3× CPU render quality. The ordinary production app renders saved worlds in real Wayland windows at all three scales. Win32 production and AetherUiDriver builds run under Wine, including native dialogs and mapped-window gameplay. Against Aether UI `466fb5da`, the full GTK/X11 and Wayland AetherUiDriver suites pass; GTK includes concurrent AetherUiDriver, RexxAE, and Python actions to one app. The 3× block, animation/species, and clock render regressions, Win32-under-Wine gameplay at 1× with live concurrency, and `tests/script-world.py` also pass, including the island-restoration demo. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. Native AppKit, Windows, and FreeBSD coverage is configured in the platform workflows, with results recorded in `PORTING.md` when available. The shared world/gameplay regression executable also cross-builds for Linux ARM64 (glibc and musl), Linux x86-64 musl, macOS x86-64 and ARM64, and FreeBSD x86-64 and ARM64.
 
 Voxel does not read Omarchy or another desktop theme directly. Its foreground, toolbar symbols, and selection controls follow system light/dark changes. Set optional `VOXEL_ACCENT` and `VOXEL_FOREGROUND` environment variables to six-digit RGB values (with or without `#`) to override the accent and foreground across operating systems. The CPU renderer defaults to a 2×2 depth-tested sample grid per output pixel for smoother edges. Choose 1×, 2×, or 3× in **Settings → Rendering quality**; higher settings use more CPU and memory, while 1× keeps the single-sample path for lower-power machines. Voxel uses at most four render threads, automatically capped by the online CPU count. Set `VOXEL_RENDER_THREADS=1` through `4` to cap it explicitly in a container with a smaller CPU quota than its reported CPU count. The quality choice is saved separately from the world, and `VOXEL_RENDER_SCALE` overrides it at startup.
 
