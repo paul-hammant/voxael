@@ -229,7 +229,7 @@ python3 tests/script-world.py --output build/scripted-test-world.json
 xvfb-run -a env GDK_BACKEND=x11 python3 tests/ui-driver.py build/voxel-test build/scripted-test-world.json
 ```
 
-The Linux driver suite also checks that a Rexx script and the Python command client can place different pieces concurrently through one live app queue:
+The Linux driver suite also checks that a Rexx script and the Python command client can place different pieces concurrently through one live app queue. It then runs the complete island-restoration example against that same app and checks the resulting pieces and animation preset:
 
 ```sh
 xvfb-run -a env GDK_BACKEND=x11 python3 tests/ui-driver.py build/voxel-test --live-rexx

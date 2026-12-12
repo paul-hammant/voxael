@@ -1473,6 +1473,34 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                     ("voxel-block-wood", 8, 4), ("voxel-block-stone", 10, 4)
                 }, additions
                 print("AetherUiDriver, RexxAE, and Python exercised the same live app concurrently.")
+
+                # Run the user-facing multi-step Rexx example through the live
+                # app queue as well as through the offline runner. Clearing
+                # first makes its expected world independent of earlier UI
+                # interactions in this driver session.
+                cleared = subprocess.run([*sender, "clear"], timeout=10,
+                                          check=False, capture_output=True, text=True)
+                assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
+                restoration = root / "examples/island-restoration.rexx"
+                live_restore = subprocess.run(
+                    ["wine", path_for_app(runner), "--live", path_for_app(queue),
+                     path_for_app(restoration)] if live_wine else
+                    [str(runner), "--live", str(queue), str(restoration)],
+                    timeout=90, check=False, capture_output=True, text=True,
+                )
+                assert live_restore.returncode == 0, (
+                    live_restore.stdout, live_restore.stderr
+                )
+                restored = gameplay("state")["value"]
+                restored_styles = [piece["style"] for piece in restored["pieces"]]
+                assert len(restored_styles) == 22 and \
+                    restored["animationLevel"] == "high", restored
+                assert restored_styles.count("voxel-block-grass") == 13 and \
+                    restored_styles.count("voxel-block-water") == 1 and \
+                    restored_styles.count("voxel-block-stone") == 1 and \
+                    restored_styles.count("voxel-animal-chicken") == 1 and \
+                    restored_styles.count("voxel-animal-sheep") == 1, restored_styles
+                print("AetherUiDriver verified the Rexx island-restoration example in the live app.")
         except Exception:
             print(log.read_text(), file=sys.stderr, end="")
             raise
