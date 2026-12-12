@@ -108,6 +108,7 @@ draw_icon(canvas: int, scene: ptr, glyph: ptr, width: float, height: float) {
 }
 
 button_face(button: Widget, label: string, w: int, h: int) -> int {
+    _ = ui.a11y_label(button, label)
     _ = ui.style_tooltip(button, label)
     canvas = ui.canvas_create(null, w, h)
     _ = ui.button_set_content(button, ui.canvas_widget(canvas))

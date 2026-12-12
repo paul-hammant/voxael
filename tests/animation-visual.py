@@ -617,7 +617,7 @@ def run_animal_previews(directory):
                 request(f"/widget/{button['id']}/click", "POST")
 
             picker, = [item for item in items if item.get("type") == "picker"]
-            request(f"/widget/{picker['id']}/set_value", "POST", v=2)
+            request(f"/widget/{picker['id']}/set_value?v=2", "POST")
             items = request("/widgets")
             preview, = [item for item in items if item.get("type") == "canvas" and
                         item.get("a11y_name", "").startswith("Catalog preview.")]
