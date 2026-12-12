@@ -51,6 +51,8 @@ def run(directory):
     world.write_text(json.dumps({"version": 2, "animationLevel": "none", "pieces": [
         {"id": "visible-grass", "style": "voxel-block-grass", "x": 0,
          "y": 0, "z": 0, "bottom": 0, "size": 1},
+        {"id": "visible-stone", "style": "voxel-block-stone", "x": 1,
+         "y": 0, "z": 0, "bottom": 0, "size": 1, "locked": True},
     ]}))
 
     with socket.socket() as reserved:
@@ -123,7 +125,7 @@ def run(directory):
 
             scene = next(item for item in widgets
                          if item.get("a11y_name") == "Isometric voxel world")
-            drive(f"/canvas/{scene['canvas']}/click", x=scene["w"] / 2,
+            drive(f"/canvas/{scene['canvas']}/click", x=scene["w"] / 2 - 30,
                   y=scene["h"] * 0.53 - 11)
             raise_button = next(item for item in widgets
                                 if item.get("type") == "button" and item.get("text") == "Raise")
@@ -178,6 +180,45 @@ def run(directory):
             )
             print("Mapped Wayland toolbar rotation, lock protection, unlock, Lower, and Raise passed.")
 
+            toolbar("Lower")
+            wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("y") == 0,
+                "mapped Wayland island drag setup",
+            )
+            cx, cy = round(scene["w"] / 2), round(scene["h"] * 0.53)
+            toolbar("Center")
+            toolbar("Island")
+            drive(f"/canvas/{scene['canvas']}/click", x=cx - 22, y=cy - 22)
+            drive(f"/canvas/{scene['canvas']}/release", x=cx - 22, y=cy - 22)
+            drive(f"/canvas/{scene['canvas']}/click", x=cx, y=cy + 74)
+            drive(f"/canvas/{scene['canvas']}/move", x=cx + 88, y=cy + 74)
+            drive(f"/canvas/{scene['canvas']}/release", x=cx + 88, y=cy + 74)
+            moved = wait_world(
+                lambda state: len(state["pieces"]) == 2 and all(
+                    abs(piece["x"] - x) < 0.02 and abs(piece["z"] - z) < 0.02
+                    for piece, (x, z) in zip(state["pieces"], ((1, -1), (2, -1)))),
+                "mapped Wayland connected-island drag",
+            )
+            assert moved["pieces"][1]["locked"] is True, moved
+            toolbar("Center")
+            drive(f"/canvas/{scene['canvas']}/click", x=cx + 51, y=cy - 52)
+            drive(f"/canvas/{scene['canvas']}/release", x=cx + 51, y=cy - 52)
+            turned = wait_world(
+                lambda state: len(state["pieces"]) == 2 and all(
+                    abs(piece["x"] - x) < 0.02 and abs(piece["z"] - z) < 0.02
+                    for piece, (x, z) in zip(state["pieces"],
+                                             ((1.5, -1.5), (1.5, -0.5)))),
+                "mapped Wayland connected-island turn",
+            )
+            assert [piece["rotation"] for piece in turned["pieces"]] == [0, 1], turned
+            assert turned["pieces"][1]["locked"] is True, turned
+            toolbar("Center")
+            drive(f"/canvas/{scene['canvas']}/click", x=cx + 74, y=cy - 52)
+            drive(f"/canvas/{scene['canvas']}/release", x=cx + 74, y=cy - 52)
+            wait_world(lambda state: not state["pieces"], "mapped Wayland island removal")
+            print("Mapped Wayland AetherUiDriver dragged, turned, and removed a connected island.")
+
             preview = next(item for item in widgets
                            if item.get("type") == "canvas" and
                            item.get("a11y_name", "").startswith("Catalog preview"))
@@ -190,16 +231,14 @@ def run(directory):
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 saved = json.loads(world.read_text())
-                if len(saved["pieces"]) == 2:
+                if len(saved["pieces"]) == 1:
                     break
                 if app.poll() is not None:
                     raise RuntimeError(f"Voxel exited during mapped preview keyboard input:\n{log.read_text()}")
                 time.sleep(0.05)
             else:
                 raise AssertionError(f"mapped preview Right and Return did not stage an item: {saved}")
-            assert {piece["style"] for piece in saved["pieces"]} == {
-                "voxel-block-grass", "voxel-block-stone"
-            }, saved
+            assert saved["pieces"][0]["style"] == "voxel-block-stone", saved
             print("Mapped Wayland AetherUiDriver preview Right and Return placed Stone.")
     except Exception:
         if log.exists():

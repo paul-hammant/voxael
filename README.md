@@ -178,7 +178,7 @@ AETHER_UI_WITH_DRIVER=1 ./build.sh
 xvfb-run -a env GDK_BACKEND=x11 python3 tests/ui-driver.py
 ```
 
-To check actual GTK window presentation and mapped-window gameplay over a no-GPU Wayland compositor, run `python3 tests/wayland-visible.py` with Weston and Pillow installed. The test starts Weston with Pixman, leaves the Voxel window mapped, captures a screenshot through AetherUiDriver, clicks the scene, then exercises Raise, Turn left, lock protection, unlock, Lower, and Raise through the toolbar. It also browses the preview and places Stone with Right and Return. Set `VOXEL_VISIBLE_SCREENSHOT=/path/to/window.png` to retain that screenshot for visual inspection. The same mapped check passes at the lower-power 1× CPU render scale:
+To check actual GTK window presentation and mapped-window gameplay over a no-GPU Wayland compositor, run `python3 tests/wayland-visible.py` with Weston and Pillow installed. The test starts Weston with Pixman, leaves the Voxel window mapped, captures a screenshot through AetherUiDriver, exercises toolbar Raise, Turn left, lock protection, unlock, and Lower, then drags, turns, and removes a connected island that includes a locked member. It also browses the preview and places Stone with Right and Return. This mapped interaction check passes at 1×, 2×, and 3× CPU render scales. Set `VOXEL_VISIBLE_SCREENSHOT=/path/to/window.png` to retain the captured frame:
 
 ```sh
 VOXEL_RENDER_SCALE=1 python3 tests/wayland-visible.py
