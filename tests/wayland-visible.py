@@ -101,6 +101,26 @@ def run(directory):
                 with opener.open(Request(url, method="POST"), timeout=5) as response:
                     return json.load(response)
 
+            def toolbar(label):
+                query = urlencode({"type": "button", "text": label})
+                with opener.open(f"http://127.0.0.1:{port}/widgets?{query}",
+                                 timeout=5) as response:
+                    matches = json.load(response)
+                assert len(matches) == 1, (label, matches)
+                drive(f"/widget/{matches[0]['id']}/click")
+
+            def wait_world(predicate, description):
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    saved = json.loads(world.read_text())
+                    if predicate(saved):
+                        return saved
+                    if app.poll() is not None:
+                        raise RuntimeError(
+                            f"Voxel exited during {description}:\n{log.read_text()}")
+                    time.sleep(0.05)
+                raise AssertionError(f"{description} did not update the saved world: {saved}")
+
             scene = next(item for item in widgets
                          if item.get("a11y_name") == "Isometric voxel world")
             drive(f"/canvas/{scene['canvas']}/click", x=scene["w"] / 2,
@@ -119,6 +139,44 @@ def run(directory):
             else:
                 raise AssertionError(f"mapped Wayland canvas click and Raise did not edit the world: {saved}")
             print("Mapped Wayland AetherUiDriver click and Raise updated the saved world.")
+
+            piece = saved["pieces"][0]
+            piece_id = piece["id"]
+            toolbar("Turn left")
+            saved = wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("rotation") == 3,
+                "mapped Wayland Turn left",
+            )
+            toolbar("Lock / unlock")
+            saved = wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("locked") is True,
+                "mapped Wayland lock",
+            )
+            toolbar("Raise")
+            saved = json.loads(world.read_text())
+            locked_piece = next(item for item in saved["pieces"] if item["id"] == piece_id)
+            assert locked_piece["y"] == 1, locked_piece
+            toolbar("Lock / unlock")
+            wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("locked") is False,
+                "mapped Wayland unlock",
+            )
+            toolbar("Lower")
+            wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("y") == 0,
+                "mapped Wayland Lower",
+            )
+            toolbar("Raise")
+            wait_world(
+                lambda state: next((item for item in state["pieces"]
+                                    if item["id"] == piece_id), {}).get("y") == 1,
+                "mapped Wayland Raise",
+            )
+            print("Mapped Wayland toolbar rotation, lock protection, unlock, Lower, and Raise passed.")
 
             preview = next(item for item in widgets
                            if item.get("type") == "canvas" and
