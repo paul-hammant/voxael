@@ -2,17 +2,19 @@
 
 Build floating islands, plant trees, and watch wildlife explore in a standalone isometric sandbox. Voxel runs in an ordinary desktop window using Aether UI. Its 3D geometry is drawn into a depth buffer by ae3d's CPU canvas.
 
+![Voxael gameplay showing a restored island with a bridge, trees, a chicken, and a sheep, with the animal catalog open](assets/aether-island-restoration.png)
+
 ## Build and run
 
-Use Aether **0.975.0 or later** (the minimum supported version). The latest tested compiler is **Aether 0.979.0**. The workflows pin Aether UI `466fb5da` and Ae3D main `ee69c46b` with aephysics `4063540c`; Ae3D main includes the merged PR #1442 CPU-canvas flat-RGB and sample-grid support. This exact dependency set passed GTK/X11, CPU-only Wayland, mapped Wayland gameplay, rendered-frame checks, and Win32-under-Wine gameplay locally. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. See [PORTING.md](PORTING.md) for the full matrix and limits. The commands below create isolated dependency checkouts at the tested commits, leaving any existing sibling checkouts untouched:
+Use Aether **0.984.0 or later**. The workflows pin Aether UI `3aa8ff60` and Ae3D main `ee69c46b` with aephysics `4063540c`. This Ae3D commit includes the merged PR #1442 CPU-canvas flat-RGB and sample-grid support. The commands below create isolated checkouts at the same revisions. See [PORTING.md](PORTING.md) for platform validation.
 
 ```sh
 tmpdeps="$(mktemp -d)"
 trap 'rm -rf "$tmpdeps"' EXIT
 git clone https://github.com/aether-lang-dev/aether-ui.git "$tmpdeps/aether-ui"
-git -C "$tmpdeps/aether-ui" checkout --detach 466fb5daddea2747637689923414eaf06b95bedd
+git -C "$tmpdeps/aether-ui" checkout --detach 3aa8ff601c894731f908ff7ad61f983607950451
 git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$tmpdeps/ae3d"
-git -C "$tmpdeps/ae3d" fetch origin refs/heads/main
+git -C "$tmpdeps/ae3d" fetch origin ee69c46b044e7cb43b68642f4dbbf7be52534d95
 test "$(git -C "$tmpdeps/ae3d" rev-parse FETCH_HEAD)" = ee69c46b044e7cb43b68642f4dbbf7be52534d95
 git -C "$tmpdeps/ae3d" checkout --detach FETCH_HEAD
 git -C "$tmpdeps/ae3d" submodule update --init deps/aephysics
@@ -21,7 +23,7 @@ AETHER_AE=/path/to/ae AETHER_UI_ROOT="$tmpdeps/aether-ui" AE3D_ROOT="$tmpdeps/ae
 ./build/voxel
 ```
 
-Replace `/path/to/ae` with an Aether 0.975.0 or newer compiler. Run `build/voxel.exe` on Windows. Set `VOXEL_TARGET=x86_64-windows` to cross-build that executable from Linux.
+Replace `/path/to/ae` with an Aether 0.984.0 or newer compiler. Run `build/voxel.exe` on Windows. Set `VOXEL_TARGET=x86_64-windows` to cross-build that executable from Linux.
 
 | Desktop | Build dependencies |
 | --- | --- |
@@ -29,7 +31,7 @@ Replace `/path/to/ae` with an Aether 0.975.0 or newer compiler. Run `build/voxel
 | macOS | Xcode command line tools |
 | Windows | MSYS2 / MinGW |
 
-The Voxel renderer uses the ae3d CPU canvas and does not need GLFW, Vulkan, or hardware GPU acceleration. The full AetherUiDriver gameplay suite passes locally on Linux with GTK4 over X11 and through a CPU-only Weston/Pixman Wayland compositor; the driver also checks mapped Wayland gameplay and 1×, 2×, and 3× CPU render quality. The ordinary production app renders saved worlds in real Wayland windows at all three scales. Win32 production and AetherUiDriver builds run under Wine, including native dialogs and mapped-window gameplay. Against Aether UI `466fb5da`, the full GTK/X11 and Wayland AetherUiDriver suites pass; GTK includes concurrent AetherUiDriver, RexxAE, and Python actions to one app. The 3× block, animation/species, and clock render regressions, Win32-under-Wine gameplay at 1× with live concurrency, and `tests/script-world.py` also pass, including the island-restoration demo. Hosted workflow status is currently unverified from this workspace because DNS resolution for `github.com` is failing. Native AppKit, Windows, and FreeBSD coverage is configured in the platform workflows, with results recorded in `PORTING.md` when available. The shared world/gameplay regression executable also cross-builds for Linux ARM64 (glibc and musl), Linux x86-64 musl, macOS x86-64 and ARM64, and FreeBSD x86-64 and ARM64.
+The Voxel renderer uses the ae3d CPU canvas and does not need GLFW, Vulkan, or hardware GPU acceleration. The full AetherUiDriver gameplay suite passes locally on Linux with GTK4 over X11 and through a CPU-only Weston/Pixman Wayland compositor; the driver also checks mapped Wayland gameplay and 1×, 2×, and 3× CPU render quality. The ordinary production app renders saved worlds in real Wayland windows at all three scales. Win32 production and AetherUiDriver builds run under Wine, including native dialogs and mapped-window gameplay. The full GTK/X11 and Wayland AetherUiDriver suites have passed; GTK includes concurrent AetherUiDriver, RexxAE, and Python actions to one app. The 3× block, animation/species, and clock render regressions, Win32-under-Wine gameplay at 1× with live concurrency, and `tests/script-world.py` also pass, including the island-restoration demo. Native AppKit, Windows, and FreeBSD coverage is configured in the platform workflows, with results recorded in `PORTING.md` when available. The shared world/gameplay regression executable also cross-builds for Linux ARM64 (glibc and musl), Linux x86-64 musl, macOS x86-64 and ARM64, and FreeBSD x86-64 and ARM64.
 
 Voxel does not read Omarchy or another desktop theme directly. Its foreground, toolbar symbols, and selection controls follow system light/dark changes. Set optional `VOXEL_ACCENT` and `VOXEL_FOREGROUND` environment variables to six-digit RGB values (with or without `#`) to override the accent and foreground across operating systems. The CPU renderer defaults to a 2×2 depth-tested sample grid per output pixel for smoother edges. Choose 1×, 2×, or 3× in **Settings → Rendering quality**; higher settings use more CPU and memory, while 1× keeps the single-sample path for lower-power machines. Voxel uses at most four render threads, automatically capped by the online CPU count. Set `VOXEL_RENDER_THREADS=1` through `4` to cap it explicitly in a container with a smaller CPU quota than its reported CPU count. The quality choice is saved separately from the world, and `VOXEL_RENDER_SCALE` overrides it at startup.
 
@@ -41,7 +43,7 @@ The toolbar uses AeVG symbols. Hover over a toolbar button to see its action nam
 
 | Action | Control |
 | --- | --- |
-| Place a piece | Choose a catalog item, then click the scene, click its live preview, or use **Place in staging area**. Catalog buttons show 3D swatches. Click a different swatch to select it, then click it again to stage it. With the preview focused, Left and Right browse pieces, Up and Down change category, and Return places the previewed piece. A block placed on a block face inherits its scale. Right-click or choose **Select** to leave placement mode. |
+| Place a piece | Choose a category from the picker and select a swatch, then click the scene, click its live preview, or use **Place in staging area**. Catalog buttons show 3D swatches. Click a different swatch to select it, then click it again to stage it. With the preview focused, Left and Right browse pieces, Up and Down change category, and Return places the previewed piece. A block placed on a block face inherits its scale. Right-click or choose **Select** to leave placement mode. |
 | Move one piece | Choose **Select**, then drag it. Away from magnetic snap targets it moves freely and may overlap other pieces. Near an unoccupied block slot, it snaps to a side or the top and can change elevation. |
 | Move an island | Drag its outer border after hovering over or selecting a piece, hold **Ctrl** or **Alt** while dragging a piece, or choose **Island**. Nearby pieces connected on the same or adjacent levels move together, including locked pieces attached to an unlocked drag root. |
 | Edit the selection | Use **Raise**, **Lower** (down to elevation zero), **Turn left**, **Turn right**, **Lock / unlock**, or **Remove**. A lock blocks direct single-piece movement, resizing, and removal; connected-island actions still include locked members, as in the original. To resize any unlocked piece, drag its corner or use **Smaller** or **Larger**. An island turns about its centre. |
@@ -51,6 +53,8 @@ The toolbar uses AeVG symbols. Hover over a toolbar button to see its action nam
 | Replace the world | Press **Empty world** or **Starter island** twice. |
 
 The catalog contains 10 blocks, 5 trees, 5 animals, 8 props, and a floating clock. Animals take short walks across exposed modular block surfaces. Bridge and stepping-stone props remain decorative, matching the QML surface scan. Chickens peck after a walk, foxes and cats may sit, and sheep and pigs do not add those post-walk actions. Islands and individual pieces can also float independently.
+
+![A larger floating island with two waterways, trees, lanterns, and fountains, with the block catalog open](assets/aether-large-island.png)
 
 World edits save automatically to `$XDG_STATE_HOME/voxel/world.json` when set, otherwise to `~/.local/state/voxel/world.json` on Linux and FreeBSD, `~/Library/Application Support/Voxel/world.json` on macOS, or `%LOCALAPPDATA%/Voxel/world.json` on Windows. Set `VOXEL_WORLD` to use any other save file. Rendering quality is stored separately in `settings.json` in the same per-user Voxel state directory; use `VOXEL_SETTINGS` to choose another preference file.
 

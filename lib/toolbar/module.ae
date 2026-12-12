@@ -10,8 +10,6 @@ import vg.grammar.factories
 exports(icon_button, button_face, vector_scene, vector_symbol, SELECT, ISLAND, RAISE, LOWER,
     TURN_LEFT, TURN_RIGHT, LOCK, REMOVE, ZOOM_OUT, ZOOM_IN, CENTER, RESIZE, set_appearance)
 
-// The same native child slot Aether UI uses for its AeVG button faces.
-extern aether_ui_widget_set_child_impl(parent_handle: Widget, child_handle: Widget)
 extern free(p: ptr)
 
 const SELECT = 0
@@ -26,14 +24,11 @@ const ZOOM_OUT = 8
 const ZOOM_IN = 9
 const CENTER = 10
 const RESIZE = 11
-const BUTTON_WIDTH = 44
-const BUTTON_HEIGHT = 36
 
 struct IconFace {
     canvas: int
     scene: ptr
     glyph: ptr
-    frame: ptr
     action: int
     next: *IconFace
 }
@@ -45,10 +40,6 @@ icon_ink() -> string {
     return if g_icon_dark == 1 { "#e8edf2" } else { "#31383e" }
 }
 
-icon_border() -> string {
-    return if g_icon_dark == 1 { "#545d67" } else { "#bfc3c7" }
-}
-
 set_appearance(dark: int) {
     g_icon_dark = dark
     face = g_icon_faces as *IconFace
@@ -56,11 +47,7 @@ set_appearance(dark: int) {
         ink = icon_ink()
         if face.action == RAISE || face.action == LOWER { vg.fill(face.glyph, ink) }
         else { vg.stroke(face.glyph, ink, 1.8) }
-        if face.frame != null {
-            vg.fill(face.frame, if dark == 1 { "#252a30" } else { "#f7f7f6" })
-            vg.stroke(face.frame, icon_border(), 1.0)
-        }
-        draw_icon(face.canvas, face.scene, face.glyph, face.frame, 22.0, 22.0)
+        draw_icon(face.canvas, face.scene, face.glyph, 24.0, 24.0)
         face = face.next
     }
 }
@@ -109,11 +96,8 @@ vector_symbol(root: ptr, action: int, ink: string) -> ptr {
     return path
 }
 
-draw_icon(canvas: int, scene: ptr, glyph: ptr, frame: ptr, width: float, height: float) {
+draw_icon(canvas: int, scene: ptr, glyph: ptr, width: float, height: float) {
     if width < 1 || height < 1 { return }
-    if frame != null {
-        vg.transform(frame, "scale(${width / BUTTON_WIDTH}, ${height / BUTTON_HEIGHT})")
-    }
     size = math.min_float(22.0, math.min_float(width, height))
     x = (width - size) * 0.5
     y = (height - size) * 0.5
@@ -124,63 +108,29 @@ draw_icon(canvas: int, scene: ptr, glyph: ptr, frame: ptr, width: float, height:
 }
 
 button_face(button: Widget, label: string, w: int, h: int) -> int {
-    _ = ui.a11y_label(button, label)
     _ = ui.style_tooltip(button, label)
     canvas = ui.canvas_create(null, w, h)
-    ui.canvas_size(canvas, w, h)
-    face = ui.canvas_widget(canvas)
-    ui.set_focusable(face, 0)
-    _ = ui.a11y_role(face, "none")
-    _ = ui.click_through(face, 1)
-    aether_ui_widget_set_child_impl(button, face)
-    when target.os == "windows" {
-        // Win32 sizes the child from the button's current client rectangle.
-        // At construction that rectangle is still empty.
-        ui.on_layout(button) callback | _w: int, _h: int | {
-            aether_ui_widget_set_child_impl(button, face)
-        }
-    }
+    _ = ui.button_set_content(button, ui.canvas_widget(canvas))
     return canvas
 }
 
 icon_button(_ctx: ptr, action: int, label: string, on_press: fn) -> Widget {
     button = ui.btn(_ctx, label, on_press)
-    _ = ui.style_width(button, BUTTON_WIDTH)
-    _ = ui.style_height(button, BUTTON_HEIGHT)
-    canvas = button_face(button, label, 22, 22)
+    canvas = button_face(button, label, 24, 24)
     scene = vector_scene(canvas)
     root = vg.vg_root(scene)
-    dark = ui.is_dark_mode() == 1
-    g_icon_dark = if dark { 1 } else { 0 }
-    frame = null
-    when target.os == "windows" {
-        // A Win32 child canvas paints over the native face, including its
-        // outline. Keep an outline and keyboard focus ring on the canvas.
-        frame = vg.path(root, "M5 1 H39 Q43 1 43 5 V31 Q43 35 39 35 H5 Q1 35 1 31 V5 Q1 1 5 1 Z")
-        vg.fill(frame, if dark { "#252a30" } else { "#f7f7f6" })
-        border = icon_border()
-        vg.stroke(frame, border, 1.0)
-        ring = frame
-        _ = ui.on_focus_change(button) callback | inside: int | {
-            if inside == 1 { vg.stroke(ring, "#3588de", 2.0) }
-            else { vg.stroke(ring, icon_border(), 1.0) }
-            ui.canvas_clear(canvas)
-            vg.vg_flush(scene)
-            ui.canvas_redraw(canvas)
-        }
-    }
+    g_icon_dark = ui.is_dark_mode()
     path = vector_symbol(root, action, icon_ink())
     face = heap.new(IconFace)
     face.canvas = canvas
     face.scene = scene
     face.glyph = path
-    face.frame = frame
     face.action = action
     face.next = g_icon_faces as *IconFace
     g_icon_faces = face as ptr
     ui.canvas_on_resize(canvas) callback | width: float, height: float | {
-        draw_icon(canvas, scene, path, frame, width, height)
+        draw_icon(canvas, scene, path, width, height)
     }
-    draw_icon(canvas, scene, path, frame, 22.0, 22.0)
+    draw_icon(canvas, scene, path, 24.0, 24.0)
     return button
 }

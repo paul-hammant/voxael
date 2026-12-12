@@ -307,7 +307,8 @@ def run(directory):
             pixel = request(f"/canvas/{scene['canvas']}/pixel", x=halo_x - scene["x"],
                             y=halo_y - scene["y"], w=width, h=height)["pixel"]
             assert (pixel >> 24) & 255 == 255, hex(pixel & 0xffffffff)
-            press("Settings")
+            picker, = [item for item in items if item.get("type") == "picker"]
+            request(f"/widget/{picker['id']}/set_value", "POST", v=5)
             press("High")
             high = moving(sample())
             trees = {style for style in STYLES if style.startswith("tree-")}
@@ -615,7 +616,8 @@ def run_animal_previews(directory):
                            item["text"] == label]
                 request(f"/widget/{button['id']}/click", "POST")
 
-            press("Animals")
+            picker, = [item for item in items if item.get("type") == "picker"]
+            request(f"/widget/{picker['id']}/set_value", "POST", v=2)
             items = request("/widgets")
             preview, = [item for item in items if item.get("type") == "canvas" and
                         item.get("a11y_name", "").startswith("Catalog preview.")]

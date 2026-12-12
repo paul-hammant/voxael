@@ -61,6 +61,12 @@ The Linux workflow now runs pinned GTK/X11, CPU-only Wayland, mapped Wayland, re
 
 The block outline strip scales with both camera zoom and resized block size, matching QML's fixed-width Canvas stroke across the 0.6–5.0 displayed-size range. Generic box faces (including tree and prop meshes) calculate their stroke width independently from each projected face's inradius; this corrects the former fixed 4.5% strip, which changed apparent width with camera zoom and object size. Tree boxes use QML's 0.8 px stroke, while prop boxes use QML's 0.6 px stroke. `tests/rustle.ae` exercises the same exported projection helper at both stroke widths, camera zooms 12× and 40×, and displayed-size limits, as well as pixel coverage for block outlines; the ae3d render regression passes. The block palette/detail screenshot regression and complete GTK/X11 AetherUiDriver suite pass at 3× against the rebuilt renderer. The animation palette check accepts either an exposed tiny prop face or the expected 22% QML black-blended stroke when the source-width outline covers that face at capture scale. The complete AetherUiDriver suite also passes on CPU-only Weston/Pixman Wayland at 1×. `tests/win32-dialogs.py` uses AetherUiDriver to open real Win32 Open and Save As dialogs under Wine/Xvfb, round-trip a native world, and import a Quickshell world while verifying its screens, scale, animation profile, piece IDs, and unchanged original file. That native-dialog import/save flow passes. The remaining visible block-edge difference is antialiasing and edge coverage in ae3d's CPU triangle rasterizer.
 
+## Dependency update (2026-12-12)
+
+Voxael now requires Aether 0.984.0 and pins Aether UI `3aa8ff601c894731f908ff7ad61f983607950451`. The toolbar and swatches use public button content, the catalog uses one native category picker, and the native-window test checks `mapped` from `GET /windows`. The dependency update also picks up AppKit and UIKit canvas readback caching. Ae3D stays at main commit `ee69c46b044e7cb43b68642f4dbbf7be52534d95`, which contains PR #1442, with aephysics `4063540c481cd6bf63a16bad61bd7dac492b760c`.
+
+The validation and findings below describe earlier dependency revisions unless dated otherwise.
+
 ## Aether
 
 - Aether 0.970.0 and a stale 0.973.0 build both rejected Aether UI's `const NO_WIDGET = 0 as Widget` with E0200. Compile a one-line `import ui` program with either compiler to reproduce it. Aether commit `f8613ccde` makes a value cast of a constant a constant. A clean 0.975.0 build compiles the same import.

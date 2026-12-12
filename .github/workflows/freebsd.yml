@@ -14,9 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
-      AETHER_UI_REV: 466fb5daddea2747637689923414eaf06b95bedd
-      AE3D_REF: refs/heads/main
+      AETHER_REV: 0bd4f3217e728c3712beb70392558c9f83d92dab
+      AETHER_UI_REV: 3aa8ff601c894731f908ff7ad61f983607950451
       AE3D_REV: ee69c46b044e7cb43b68642f4dbbf7be52534d95
       AEPHYSICS_REV: 4063540c481cd6bf63a16bad61bd7dac492b760c
       REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
@@ -28,7 +27,7 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           release: "15.1"
-          envs: AETHER_REV AETHER_UI_REV AE3D_REF AE3D_REV AEPHYSICS_REV REXXAE_REV
+          envs: AETHER_REV AETHER_UI_REV AE3D_REV AEPHYSICS_REV REXXAE_REV
           prepare: |
             pkg install -y bash curl dejavu gdb git gtk4 libepoxy pkgconf python3 py312-pillow xdotool xorg-vfbserver
             fc-cache -f
@@ -47,7 +46,7 @@ jobs:
             git clone https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"
             git -C "$deps/aether-ui" checkout --detach "$AETHER_UI_REV"
             git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
-            git -C "$deps/ae3d" fetch origin "$AE3D_REF"
+            git -C "$deps/ae3d" fetch origin "$AE3D_REV"
             test "$(git -C "$deps/ae3d" rev-parse FETCH_HEAD)" = "$AE3D_REV"
             git -C "$deps/ae3d" checkout --detach FETCH_HEAD
             git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
@@ -57,7 +56,7 @@ jobs:
 
             curl -fsSL "https://raw.githubusercontent.com/aether-lang-dev/aether/$AETHER_REV/get.sh" \
               -o "$HOME/get-aether.sh"
-            PREFIX="$HOME/aether" sh "$HOME/get-aether.sh" v0.979.0
+            PREFIX="$HOME/aether" sh "$HOME/get-aether.sh" v0.984.0
             export AETHER_AE="$HOME/aether/bin/ae"
             export AETHER_UI_ROOT="$deps/aether-ui"
             export AE3D_ROOT="$deps/ae3d"

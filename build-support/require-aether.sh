@@ -15,8 +15,8 @@ require_aether() {
     major=${BASH_REMATCH[1]}
     minor=${BASH_REMATCH[2]}
     patch=${BASH_REMATCH[3]}
-    if (( major == 0 && minor < 975 )); then
-        echo "Voxel requires Aether 0.975.0 or later; found $major.$minor.$patch." >&2
+    if (( major == 0 && minor < 984 )); then
+        echo "Voxel requires Aether 0.984.0 or later; found $major.$minor.$patch." >&2
         echo "Set AETHER_AE to a newer compiler (for example: AETHER_AE=/path/to/ae ./build.sh)." >&2
         return 1
     fi
