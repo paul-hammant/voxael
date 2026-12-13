@@ -14,9 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      AETHER_REV: 1aa12d62ef806676ecd42d162d2b98d9258806a1
-      AETHER_UI_REV: 466fb5daddea2747637689923414eaf06b95bedd
-      AE3D_REF: refs/heads/main
+      AETHER_REV: 0bd4f3217e728c3712beb70392558c9f83d92dab
+      AETHER_UI_REV: 3aa8ff601c894731f908ff7ad61f983607950451
       AE3D_REV: ee69c46b044e7cb43b68642f4dbbf7be52534d95
       AEPHYSICS_REV: 4063540c481cd6bf63a16bad61bd7dac492b760c
       REXXAE_REV: c7d3b5fc763a677bc67d2876f3b5b588fa341d2f
@@ -32,14 +31,14 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64-posix fonts-wine
           sudo apt-get install -y --no-install-recommends wine
 
-      - name: Check out pinned dependencies and install Aether 0.979.0
+      - name: Check out pinned dependencies and install Aether 0.984.0
         run: |
           deps="$RUNNER_TEMP/voxel-deps"
           mkdir -p "$deps"
           git clone --no-checkout https://github.com/aether-lang-dev/aether-ui.git "$deps/aether-ui"
           git -C "$deps/aether-ui" checkout --detach "$AETHER_UI_REV"
           git clone --no-checkout https://github.com/aether-lang-dev/ae3d.git "$deps/ae3d"
-          git -C "$deps/ae3d" fetch origin "$AE3D_REF"
+          git -C "$deps/ae3d" fetch origin "$AE3D_REV"
           test "$(git -C "$deps/ae3d" rev-parse FETCH_HEAD)" = "$AE3D_REV"
           git -C "$deps/ae3d" checkout --detach FETCH_HEAD
           git -C "$deps/ae3d" submodule update --init --depth 1 deps/aephysics
@@ -49,7 +48,7 @@ jobs:
 
           curl -fsSL "https://raw.githubusercontent.com/aether-lang-dev/aether/$AETHER_REV/get.sh" \
             -o "$RUNNER_TEMP/get-aether.sh"
-          PREFIX="$RUNNER_TEMP/aether" sh "$RUNNER_TEMP/get-aether.sh" v0.979.0
+          PREFIX="$RUNNER_TEMP/aether" sh "$RUNNER_TEMP/get-aether.sh" v0.984.0
           echo "AETHER_AE=$RUNNER_TEMP/aether/bin/ae" >> "$GITHUB_ENV"
           echo "AETHER_UI_ROOT=$deps/aether-ui" >> "$GITHUB_ENV"
           echo "AE3D_ROOT=$deps/ae3d" >> "$GITHUB_ENV"

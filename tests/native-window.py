@@ -4,10 +4,8 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
-import sys
 import time
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
@@ -19,74 +17,6 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 GRASS = (34, 197, 94)
-
-
-def assert_platform_window_visible(pid):
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        matches = []
-        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        user32.GetWindowThreadProcessId.argtypes = [
-            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
-        ]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.IsIconic.argtypes = [wintypes.HWND]
-        user32.IsIconic.restype = wintypes.BOOL
-        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-        user32.MonitorFromWindow.restype = wintypes.HANDLE
-        user32.GetWindowRect.argtypes = [
-            wintypes.HWND, ctypes.POINTER(wintypes.RECT)
-        ]
-        user32.GetWindowRect.restype = wintypes.BOOL
-
-        @enum_proc
-        def visit(hwnd, _):
-            owner = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value != pid or not user32.IsWindowVisible(hwnd):
-                return True
-            rect = wintypes.RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                width = rect.right - rect.left
-                height = rect.bottom - rect.top
-                on_screen = bool(user32.MonitorFromWindow(hwnd, 0))
-                if (width >= 500 and height >= 350 and on_screen and
-                        not user32.IsIconic(hwnd)):
-                    matches.append((width, height))
-            return True
-
-        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
-        user32.EnumWindows.restype = wintypes.BOOL
-        if not user32.EnumWindows(visit, 0):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if matches:
-            return f"visible Win32 window {matches[0][0]}×{matches[0][1]}"
-        return None
-
-    if sys.platform == "darwin":
-        helper = ROOT / "tests/macos-window-visible.swift"
-        result = subprocess.run(
-            ["swift", str(helper), str(pid)], check=False, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return f"on-screen AppKit window {result.stdout.strip()}"
-        return None
-
-    if os.environ.get("DISPLAY") and shutil.which("xdotool"):
-        result = subprocess.run(
-            ["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=5, check=False,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return f"mapped X11 window {result.stdout.strip().splitlines()[0]}"
-    return "OS window mapping not queried"
 
 
 def run(executable):
@@ -163,16 +93,17 @@ def run(executable):
                         f"Voxel did not lay out a native window; widgets={names}:\n{log.read_text()}"
                     )
                 visibility_deadline = time.monotonic() + 5
-                visible_window = None
+                windows = []
                 while time.monotonic() < visibility_deadline:
-                    visible_window = assert_platform_window_visible(app.pid)
-                    if visible_window:
+                    windows = request("/windows")
+                    if any(window.get("live") is True and window.get("mapped") is True
+                           for window in windows):
                         break
                     if app.poll() is not None:
                         raise RuntimeError(f"Voxel exited before its window was shown:\n{log.read_text()}")
                     time.sleep(0.1)
-                assert visible_window, \
-                    f"Voxel did not map its OS window before the timeout ({sys.platform})"
+                else:
+                    raise AssertionError(f"Voxel did not map its OS window: {windows}")
 
                 frame = None
                 grass_pixels = 0
@@ -242,7 +173,7 @@ def run(executable):
                 print(
                     "Native Aether UI window rendered the saved world "
                     f"({frame.width}×{frame.height}, {grass_pixels} grass pixels) "
-                    f"through {visible_window}; it passed canvas selection, Raise, "
+                    "in a mapped window and passed canvas selection, Raise, "
                     "and preview placement."
                 )
         except Exception:

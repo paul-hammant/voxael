@@ -41,6 +41,15 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
         assert len(matches) == 1, (text, matches)
         request(f"/widget/{matches[0]['id']}/click", "POST")
 
+    categories = ("Blocks", "Trees", "Animals", "Props", "Clock", "Settings")
+
+    def choose_category(label):
+        picker, = request("/widgets", type="picker")
+        index = categories.index(label)
+        request(f"/widget/{picker['id']}/set_value", "POST", v=index)
+        updated, = request("/widgets", type="picker")
+        assert updated["selected"] == index, (label, updated)
+
     def answer(kind, value):
         if visible_gameplay:
             assert kind == "open", f"visible gameplay mode cannot answer {kind!r} dialogs"
@@ -109,11 +118,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
         except (ImportError, OSError, URLError, ValueError):
             pass
 
-        # AppKit currently replays the whole command buffer for every pixel
-        # read, so a dense pixelgrid request scales as canvas area times a
-        # full replay. If the AppKit window cannot be captured, sample the
-        # gameplay region through individual reads; other backends retain the
-        # denser whole-canvas signature.
+        # If an AppKit screenshot is unavailable, sample the gameplay region.
         cx, cy = target["w"] // 2, round(target["h"] * 0.53)
         points = {(cx + dx, cy + dy)
                   for dx in (-40, -20, 0, 20, 40)
@@ -236,6 +241,8 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                 h=preview["h"], step=3
             ).splitlines()
             focused_key(preview, "Down")
+            picker, = request("/widgets", type="picker")
+            assert picker["selected"] == 1, picker
             time.sleep(0.25)
             tree_preview = request(
                 f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
@@ -244,6 +251,8 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             assert tree_preview != stone_preview, \
                 "Down on the focused catalog preview should switch to the next category"
             focused_key(preview, "Up")
+            picker, = request("/widgets", type="picker")
+            assert picker["selected"] == 0, picker
             time.sleep(0.25)
             initial_preview = request(
                 f"/canvas/{preview['canvas']}/pixelgrid", w=preview["w"],
@@ -476,7 +485,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
                 assert abs(adjacent["x"] - grass["x"] - 1) < 0.000001, converted
                 assert abs(adjacent["z"] - grass["z"]) < 0.000001, converted
             press("Next world")
-            press("Settings")
+            choose_category("Settings")
             assert not canvas("Catalog preview")["visible"]
             setting_text = [item.get("text", "") for item in request("/widgets")]
             assert any("Off · freeze ambient animation; clock still updates" in text
@@ -499,7 +508,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             setting_text = [item.get("text", "") for item in request("/widgets")]
             assert any("Low · wildlife, lanterns, fountains, and fire" in text
                        for text in setting_text), setting_text
-            press("Blocks")
+            choose_category("Blocks")
             assert canvas("Catalog preview")["visible"]
             converted = json.loads(imported.read_text())
             assert (converted["activeScreen"], converted["animationLevel"]) == ("External", "low")
@@ -1164,7 +1173,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             )))
             answer("open", staging_world)
             press("Open world…")
-            press("Blocks")
+            choose_category("Blocks")
             press("Place in staging area")
             press("Place in staging area")
             staged = json.loads(staging_world.read_text())["pieces"]
@@ -1315,7 +1324,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             ])))
             answer("open", reset_world)
             press("Open world…")
-            press("Settings")
+            choose_category("Settings")
             press("Off")
             assert json.loads(reset_world.read_text())["animationLevel"] == "none"
             before_reset = reset_world.read_bytes()
@@ -1385,7 +1394,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             cleared_for_return = gameplay("clear")
             assert cleared_for_return["value"] and cleared_for_return["saved"] and \
                 not cleared_for_return["error"], cleared_for_return
-            press("Blocks")
+            choose_category("Blocks")
             preview = canvas("Catalog preview")
             focused_key(preview, "Return")
             return_deadline = time.monotonic() + 3
@@ -1412,7 +1421,7 @@ def run(app, directory, scripted_world=None, path_for_app=str, live_rexx=False,
             )
             for category, style in category_placements:
                 before = len(staged["pieces"])
-                press(category)
+                choose_category(category)
                 press("Place in staging area")
                 placement_deadline = time.monotonic() + 3
                 while time.monotonic() < placement_deadline:

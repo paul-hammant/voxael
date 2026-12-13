@@ -21,9 +21,11 @@ import ae3d.jobs
 extern voxel_canvas_pointer(handle: Widget, x: ptr, y: ptr) -> int
 
 const SETTINGS = 5
+const CATALOG_GROUPS = SETTINGS + 1
 const SWATCH_COLUMNS = 4
 
 struct Swatch {
+    button: Widget
     canvas: int
     width: int
     height: int
@@ -50,8 +52,9 @@ struct App {
     tool: Widget
     profile: Widget
     screen_label: Widget
-    catalog_pages: Widget[6]
-    catalog_tabs: Widget[6]
+    category_picker: Widget
+    swatch_grid: Widget
+    catalog_settings: Widget
     profile_buttons: Widget[3]
     quality_buttons: Widget[3]
     quality_label: Widget
@@ -1153,9 +1156,9 @@ browse_item(app: *App, direction: int) {
 }
 
 browse_category(app: *App, direction: int) {
-    next = (app.catalog_group + direction + app.catalog_pages.len) % app.catalog_pages.len
-    show_category(app, next, true)
-    focus_catalog(app)
+    current = ui.picker_get_selected(app.category_picker)
+    next = (current + direction + CATALOG_GROUPS) % CATALOG_GROUPS
+    _ = ui.picker_set_selected(app.category_picker, next)
 }
 
 focus_catalog(app: *App) {
@@ -1189,11 +1192,9 @@ add_swatch(_ctx: ptr, app: *App, kind: int) {
         else { pick_catalog(app, kind) }
         focus_catalog(app)
     }
-    _ = ui.style_width(button, 47)
-    _ = ui.style_height(button, 38)
     _ = ui.edge_insets(button, 2.0, 3.0, 2.0, 3.0)
     canvas = toolbar.button_face(button, label, 37, 30)
-    app.swatches[kind] = Swatch { canvas: canvas, width: 37, height: 30 }
+    app.swatches[kind] = Swatch { button: button, canvas: canvas, width: 37, height: 30 }
     ui.canvas_on_resize(canvas) callback | w: float, h: float | {
         app.swatches[kind].width = w as int
         app.swatches[kind].height = h as int
@@ -1206,89 +1207,76 @@ add_swatch(_ctx: ptr, app: *App, kind: int) {
     refresh_swatch(app, kind)
 }
 
-catalog_page(_ctx: ptr, app: *App, group: int) -> Widget {
-    if group == SETTINGS {
-        return ui.vstack(_ctx, 6) {
-            _ = ui.text("Animation preset")
-            app.profile = ui.text("")
-            _ = ui.style_font_size(app.profile, 12.0)
-            _ = ui.style_text_color(app.profile, 0.42, 0.48, 0.52)
-            ui.hstack(4) {
-                labels = ["Off", "Low", "High"]
-                for (i = 0; i < labels.len; i++) {
-                    level = i
-                    button = ui.btn(labels[i]) callback { profile(app, level) }
-                    app.profile_buttons[i] = button
-                    _ = ui.style_width(button, 88)
-                    _ = ui.style_height(button, 42)
-                    if i == 1 { app.settings_focus = button }
-                    ui.on_key(button) callback | key: string, modifiers: int | {
-                        catalog_key(app, key, modifiers)
-                    }
+catalog_settings(_ctx: ptr, app: *App) -> Widget {
+    return ui.vstack(_ctx, 6) {
+        _ = ui.text("Animation preset")
+        app.profile = ui.text("")
+        _ = ui.style_font_size(app.profile, 12.0)
+        _ = ui.style_text_color(app.profile, 0.42, 0.48, 0.52)
+        ui.hstack(4) {
+            labels = ["Off", "Low", "High"]
+            for (i = 0; i < labels.len; i++) {
+                level = i
+                button = ui.btn(labels[i]) callback { profile(app, level) }
+                app.profile_buttons[i] = button
+                _ = ui.style_width(button, 88)
+                _ = ui.style_height(button, 42)
+                if i == 1 { app.settings_focus = button }
+                ui.on_key(button) callback | key: string, modifiers: int | {
+                    catalog_key(app, key, modifiers)
                 }
             }
-            display_profile(app)
-            _ = ui.text("Rendering quality (CPU)")
-            app.quality_label = ui.text("2× · balanced")
-            _ = ui.style_font_size(app.quality_label, 12.0)
-            _ = ui.style_text_color(app.quality_label, 0.42, 0.48, 0.52)
-            _ = ui.text("Higher scales smooth edges but use more CPU.")
-            ui.hstack(4) {
-                labels = ["1×", "2×", "3×"]
-                for (i = 0; i < labels.len; i++) {
-                    scale = i + 1
-                    button = ui.btn(labels[i]) callback { render_quality(app, scale) }
-                    app.quality_buttons[i] = button
-                    _ = ui.style_width(button, 88)
-                    _ = ui.style_height(button, 42)
-                }
-            }
-            display_render_quality(app)
         }
-    }
-    kinds = make([]int, catalog.count())
-    count = 0
-    for (kind = 0; kind < catalog.count(); kind++) {
-        if catalog.category(kind) != group { continue }
-        kinds[count] = kind
-        count++
-    }
-    return ui.vstack(_ctx, 4) {
-        for (start = 0; start < count; start += SWATCH_COLUMNS) {
-            row = ui.hstack(4)
-            for (i = start; i < count && i < start + SWATCH_COLUMNS; i++) {
-                add_swatch(row as int, app, kinds[i])
+        display_profile(app)
+        _ = ui.text("Rendering quality (CPU)")
+        app.quality_label = ui.text("2× · balanced")
+        _ = ui.style_font_size(app.quality_label, 12.0)
+        _ = ui.style_text_color(app.quality_label, 0.42, 0.48, 0.52)
+        _ = ui.text("Higher scales smooth edges but use more CPU.")
+        ui.hstack(4) {
+            labels = ["1×", "2×", "3×"]
+            for (i = 0; i < labels.len; i++) {
+                scale = i + 1
+                button = ui.btn(labels[i]) callback { render_quality(app, scale) }
+                app.quality_buttons[i] = button
+                _ = ui.style_width(button, 88)
+                _ = ui.style_height(button, 42)
             }
         }
+        display_render_quality(app)
     }
 }
 
-tab_style(button: Widget, chosen: bool) {
-    if chosen {
-        dark = ui.is_dark_mode() == 1
-        if dark { _ = ui.style_bg_color(button, 0.20, 0.33, 0.39, 1.0) }
-        else { _ = ui.style_bg_color(button, 0.85, 0.92, 0.95, 1.0) }
-    } else {
-        dark = ui.is_dark_mode() == 1
-        if dark { _ = ui.style_bg_color(button, 0.17, 0.18, 0.20, 1.0) }
-        else { _ = ui.style_bg_color(button, 0.96, 0.96, 0.96, 1.0) }
+swatch_grid(_ctx: ptr, app: *App) -> Widget {
+    return ui.vstack(_ctx, 4) {
+        // Each row holds the swatches for that position in every category.
+        // The picker shows one category's swatches within this single grid.
+        positions = make([]int, catalog.count())
+        counts = make([]int, SETTINGS)
+        longest = 0
+        for (kind = 0; kind < catalog.count(); kind++) {
+            group = catalog.category(kind)
+            positions[kind] = counts[group]
+            counts[group]++
+            if counts[group] > longest { longest = counts[group] }
+        }
+        for (start = 0; start < longest; start += SWATCH_COLUMNS) {
+            row = ui.hstack(4)
+            for (kind = 0; kind < catalog.count(); kind++) {
+                if positions[kind] >= start && positions[kind] < start + SWATCH_COLUMNS {
+                    add_swatch(row as int, app, kind)
+                }
+            }
+        }
     }
 }
 
 show_category(app: *App, group: int, activate: bool) {
-    if group < 0 || group >= app.catalog_pages.len { return }
-    if activate && group == app.catalog_group { return }
-    previous = app.catalog_group
     app.catalog_group = group
-    tab_style(app.catalog_tabs[previous], false)
-    tab_style(app.catalog_tabs[group], true)
-    for (i = 0; i < app.catalog_pages.len; i++) {
-        hidden = 1
-        if i == group { hidden = 0 }
-        _ = ui.set_hidden(app.catalog_pages[i], hidden)
-    }
     settings = group == SETTINGS
     hidden = if settings { 1 } else { 0 }
+    _ = ui.set_hidden(app.swatch_grid, hidden)
+    _ = ui.set_hidden(app.catalog_settings, 1 - hidden)
     _ = ui.set_hidden(ui.canvas_widget(app.preview.canvas), hidden)
     _ = ui.set_hidden(app.preview_navigation, hidden)
     _ = ui.set_hidden(app.stage_button, hidden)
@@ -1297,12 +1285,14 @@ show_category(app: *App, group: int, activate: bool) {
         tool(app, -1, false)
         return
     }
+    first = -1
     for (kind = 0; kind < catalog.count(); kind++) {
-        if catalog.category(kind) != group { continue }
-        if activate { pick_catalog(app, kind) }
-        else { app.catalog_kind = kind }
-        break
+        visible = catalog.category(kind) == group
+        _ = ui.set_hidden(app.swatches[kind].button, if visible { 0 } else { 1 })
+        if visible && first < 0 { first = kind }
     }
+    if activate { pick_catalog(app, first) }
+    else { app.catalog_kind = first }
 }
 
 benchmark(file: string) -> int {
@@ -1487,25 +1477,14 @@ main() {
                 panel = ui.vstack(7) {
                     app.tool = ui.text("Select and drag")
                     _ = ui.style_font_bold(app.tool)
+                    app.category_picker = ui.picker() callback |group: int| {
+                        show_category(app, group, true)
+                        focus_catalog(app)
+                    }
+                    _ = ui.a11y_label(app.category_picker, "Catalog category")
                     names = ["Blocks", "Trees", "Animals", "Props", "Clock", "Settings"]
-                    widths = [49, 44, 55, 46, 46, 60]
-                    ui.vstack(3) {
-                        for (row = 0; row < 2; row++) {
-                            ui.hstack(3) {
-                                for (column = 0; column < 3; column++) {
-                                    i = row * 3 + column
-                                    group = i
-                                    button = ui.btn(names[i]) callback {
-                                        show_category(app, group, true)
-                                        focus_catalog(app)
-                                    }
-                                    app.catalog_tabs[i] = button
-                                    _ = ui.style_width(button, widths[i])
-                                    _ = ui.style_font_size(button, 12.0)
-                                    _ = ui.edge_insets(button, 4.0, 3.0, 4.0, 3.0)
-                                }
-                            }
-                        }
+                    for (i = 0; i < names.len; i++) {
+                        ui.picker_add(app.category_picker, names[i])
                     }
                     app.preview_navigation = ui.hstack(4) {
                         ui.btn("‹") callback {
@@ -1544,13 +1523,12 @@ main() {
                     }
                     shelf = ui.scrollview() {
                         ui.vstack(0) {
-                            for (group = 0; group < app.catalog_pages.len; group++) {
-                                app.catalog_pages[group] = catalog_page(app, group)
-                            }
+                            app.swatch_grid = swatch_grid(app)
+                            app.catalog_settings = catalog_settings(app)
                         }
                     }
                     app.stage_button = ui.btn("Place in staging area") callback { stage(app) }
-                    show_category(app, 0, false)
+                    show_category(app, ui.picker_get_selected(app.category_picker), false)
                     _ = ui.fill_height(shelf)
                     ui.style_weight(shelf, 1)
                     ui.divider()

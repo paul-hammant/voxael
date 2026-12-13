@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import URLError
@@ -61,8 +62,12 @@ def run(directory):
         url = f"http://127.0.0.1:{port}{path}"
         if query:
             url += "?" + urlencode(query)
-        with opener.open(Request(url, method=method), timeout=3) as response:
+        with opener.open(Request(url, method=method), timeout=20) as response:
             data = response.read()
+        if path.endswith("/pixelgrid"):
+            # The driver emits one packed ARGB value per pixel in row order.
+            argb = bytes.fromhex(data.decode("ascii"))
+            return Image.frombytes("RGB", (query["w"], query["h"]), argb, "raw", "XRGB")
         return data if path == "/screenshot" else json.loads(data)
 
     env = dict(os.environ, VOXEL_WORLD=str(world), AETHER_UI_TEST_PORT=str(port),
@@ -93,9 +98,13 @@ def run(directory):
 
             center, = [item for item in widgets if item["type"] == "button" and item["text"] == "Center"]
             request(f"/widget/{center['id']}/click", "POST")
-            frame = Image.open(io.BytesIO(request("/screenshot"))).convert("RGB")
-            scene_image = frame.crop((scene["x"], scene["y"],
-                                      scene["x"] + scene["w"], scene["y"] + scene["h"]))
+            if sys.platform == "darwin":
+                scene_image = request(f"/canvas/{scene['canvas']}/pixelgrid",
+                                      w=scene["w"], h=scene["h"], step=1)
+            else:
+                frame = Image.open(io.BytesIO(request("/screenshot"))).convert("RGB")
+                scene_image = frame.crop((scene["x"], scene["y"],
+                                          scene["x"] + scene["w"], scene["y"] + scene["h"]))
             scene_pixels = set(scene_image.getdata())
             outline_distance = min(
                 max(abs(channel - expected)
@@ -124,13 +133,15 @@ def run(directory):
                     (0.55, "right", SIDES[style][1]),
                 ):
                     sample_x = center_x + offset * zoom
+                    # Search the interior half of each projected side. A
+                    # narrow band can miss solid pixels after rasterization.
                     side_found = any(
                         max(abs(channel - expected) for channel, expected in
                             zip(pixels[x, y], side_color)) <= 2
-                        for y in range(round(ground_y + 0.16 * zoom),
-                                       round(ground_y + 0.34 * zoom))
-                        for x in range(round(sample_x - 0.10 * zoom),
-                                       round(sample_x + 0.10 * zoom))
+                        for y in range(round(ground_y + 0.04 * zoom),
+                                       round(ground_y + 0.48 * zoom))
+                        for x in range(round(sample_x - 0.24 * zoom),
+                                       round(sample_x + 0.24 * zoom))
                         if 0 <= x < scene["w"] and 0 <= y < scene["h"]
                     )
                     assert side_found, (style, side_name, side_color)

@@ -72,6 +72,11 @@ def send(directory, action, args, wait=10.0):
     while True:
         try:
             result = json.loads(reply.read_text(encoding="utf-8"))
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            # Windows can briefly deny access to a newly published reply.
+            time.sleep(0.05)
         except FileNotFoundError:
             if time.monotonic() >= deadline:
                 # Removing a request that has not been claimed cancels it. A
@@ -83,7 +88,18 @@ def send(directory, action, args, wait=10.0):
                 raise TimeoutError("Voxel did not claim the command before timeout. The request was cancelled.") from None
             time.sleep(0.025)
         else:
-            reply.unlink()
+            while True:
+                try:
+                    reply.unlink()
+                    break
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    if time.monotonic() >= deadline:
+                        # The reply was received. A cleanup failure must not
+                        # make the caller retry an already completed command.
+                        break
+                    time.sleep(0.05)
             return result
 
 

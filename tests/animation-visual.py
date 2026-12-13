@@ -57,6 +57,14 @@ def has_stroke_blend(colors, face, opacity=0.22, tolerance=8):
     return False
 
 
+PETAL_COLORS = {
+    "red": (244, 63, 94),
+    "yellow": (253, 224, 71),
+    "blue": (56, 189, 248),
+    "violet": (192, 132, 252),
+}
+
+
 def run(directory):
     world = directory / "animation.json"
     commands = directory / "commands"
@@ -219,35 +227,8 @@ def run(directory):
             for color in ((255, 255, 255), (226, 232, 240), (100, 116, 139)):
                 assert has_near_color(cloud_colors, color), ("cloud", color)
             flower_colors = visible_colors("prop-flowers")
-            petal_colors = {
-                "red": (244, 63, 94),
-                "yellow": (253, 224, 71),
-                "blue": (56, 189, 248),
-                "violet": (192, 132, 252),
-            }
-            for color in petal_colors.values():
-                assert has_covered_color(flower_colors, color), \
-                    ("prop-flowers", color)
-            flower_rect = regions["prop-flowers"]
-            flower_image = Image.frombytes(
-                "RGB", (flower_rect[2] - flower_rect[0], flower_rect[3] - flower_rect[1]),
-                low_frames[0]["prop-flowers"])
-            petal_x_total = {name: 0 for name in petal_colors}
-            petal_counts = {name: 0 for name in petal_colors}
-            for y in range(flower_image.height):
-                for x in range(flower_image.width):
-                    pixel = flower_image.getpixel((x, y))
-                    nearest_name, nearest_error = min(
-                        ((name, max(abs(pixel[c] - color[c]) for c in range(3)))
-                         for name, color in petal_colors.items()), key=lambda item: item[1])
-                    if nearest_error <= 64:
-                        petal_x_total[nearest_name] += x
-                        petal_counts[nearest_name] += 1
-            assert all(petal_counts.values()), petal_counts
-            petal_centres = {name: petal_x_total[name] / petal_counts[name]
-                             for name in petal_colors}
-            assert petal_centres["violet"] < petal_centres["yellow"] < \
-                petal_centres["red"] < petal_centres["blue"], petal_centres
+            for color in PETAL_COLORS.values():
+                assert has_covered_color(flower_colors, color), ("prop-flowers", color)
             bench_colors = visible_colors("prop-bench")
             assert has_near_color(bench_colors, (217, 119, 6)) or \
                 has_covered_color(bench_colors, (217, 119, 6)), \
@@ -307,7 +288,8 @@ def run(directory):
             pixel = request(f"/canvas/{scene['canvas']}/pixel", x=halo_x - scene["x"],
                             y=halo_y - scene["y"], w=width, h=height)["pixel"]
             assert (pixel >> 24) & 255 == 255, hex(pixel & 0xffffffff)
-            press("Settings")
+            picker, = [item for item in items if item.get("type") == "picker"]
+            request(f"/widget/{picker['id']}/set_value", "POST", v=5)
             press("High")
             high = moving(sample())
             trees = {style for style in STYLES if style.startswith("tree-")}
@@ -502,6 +484,20 @@ def run_source_detail_palettes(directory):
                 process.wait()
 
 
+def check_flower_order(image):
+    # The close-up has solid top-face pixels. Use those inks to locate the
+    # petals without counting their shaded sides or the gold flower center.
+    petal_x = {color: [] for color in PETAL_COLORS.values()}
+    for index, pixel in enumerate(image.getdata()):
+        if pixel in petal_x:
+            petal_x[pixel].append(index % image.width)
+    assert all(petal_x.values()), {color: len(points) for color, points in petal_x.items()}
+    petal_centres = {name: sum(petal_x[color]) / len(petal_x[color])
+                     for name, color in PETAL_COLORS.items()}
+    assert petal_centres["violet"] < petal_centres["yellow"] < \
+        petal_centres["red"] < petal_centres["blue"], petal_centres
+
+
 def run_isolated_prop_motion(directory, style, should_animate=True, profile="low"):
     """Check isolated prop animation, including source props that stay static."""
     world = directory / f"{style}-motion.json"
@@ -554,6 +550,11 @@ def run_isolated_prop_motion(directory, style, should_animate=True, profile="low
                 frames.append(image.crop((scene["x"], scene["y"],
                                           scene["x"] + scene["w"],
                                           scene["y"] + scene["h"])).tobytes())
+            if style == "prop-flowers" and profile == "low":
+                width, height = scene["w"], scene["h"]
+                palette = request(f"/canvas/{scene['canvas']}/pixelgrid?w={width}&h={height}&step=1")
+                argb = bytes.fromhex(palette.decode("ascii"))
+                check_flower_order(Image.frombytes("RGB", (width, height), argb, "raw", "XRGB"))
             if should_animate:
                 assert len(set(frames)) > 1, \
                     f"isolated {style} should animate on {profile.title()}"
@@ -615,7 +616,8 @@ def run_animal_previews(directory):
                            item["text"] == label]
                 request(f"/widget/{button['id']}/click", "POST")
 
-            press("Animals")
+            picker, = [item for item in items if item.get("type") == "picker"]
+            request(f"/widget/{picker['id']}/set_value?v=2", "POST")
             items = request("/widgets")
             preview, = [item for item in items if item.get("type") == "canvas" and
                         item.get("a11y_name", "").startswith("Catalog preview.")]
